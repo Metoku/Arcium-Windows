@@ -1,0 +1,2048 @@
+diff --git a/chrome/browser/ui/helium/BUILD.gn b/chrome/browser/ui/helium/BUILD.gn
+index 56851f8..e6a110d 100644
+--- a/chrome/browser/ui/helium/BUILD.gn
++++ b/chrome/browser/ui/helium/BUILD.gn
+@@ -19,3 +19,25 @@ source_set("helium_layout_state_controller") {
+     "//chrome/common:constants",
+   ]
+ }
++
++source_set("arcium_pin_drag") {
++  sources = [
++    "helium_sidebar_drag_transaction.cc",
++    "helium_sidebar_drag_transaction.h",
++    "helium_sidebar_native_tab_drag_session.cc",
++    "helium_sidebar_native_tab_drag_session.h",
++  ]
++}
++
++executable("arcium_pin_drag_tests") {
++  testonly = true
++  sources = [
++    "helium_sidebar_drag_transaction_unittest.cc",
++    "helium_sidebar_native_tab_drag_session_unittest.cc",
++  ]
++  deps = [
++    ":arcium_pin_drag",
++    "//testing/gtest",
++    "//testing/gtest:gtest_main",
++  ]
++}
+diff --git a/chrome/browser/ui/helium/helium_sidebar_drag_transaction.cc b/chrome/browser/ui/helium/helium_sidebar_drag_transaction.cc
+new file mode 100644
+index 0000000..fdbac32
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_drag_transaction.cc
+@@ -0,0 +1,113 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_sidebar_drag_transaction.h"
++
++#include <utility>
++
++namespace helium {
++
++SidebarDragTransaction::SidebarDragTransaction(SidebarDragSource source)
++    : source_(std::move(source)) {}
++
++SidebarDragTransaction::~SidebarDragTransaction() = default;
++
++bool SidebarDragTransaction::UpdatePreview(SidebarDropIntent intent) {
++  if (!active_) {
++    return false;
++  }
++  preview_ = std::move(intent);
++  return true;
++}
++
++SidebarDragAction SidebarDragTransaction::preview_action() const {
++  if (!preview_) {
++    return SidebarDragAction::kNone;
++  }
++  return ClassifyAction(source_.placement, preview_->placement);
++}
++
++SidebarDragResult SidebarDragTransaction::Cancel() {
++  if (!active_) {
++    return {.outcome = SidebarDragOutcome::kRejectedFinished};
++  }
++  return Finish(SidebarDragOutcome::kCancelled);
++}
++
++SidebarDragResult SidebarDragTransaction::Commit(
++    const SidebarDragRevalidation& revalidation) {
++  if (!active_) {
++    return {.outcome = SidebarDragOutcome::kRejectedFinished};
++  }
++  if (!preview_) {
++    return Finish(SidebarDragOutcome::kRejectedNoPreview);
++  }
++  if (!revalidation.source) {
++    return Finish(SidebarDragOutcome::kRejectedSourceMissing);
++  }
++
++  const SidebarDragSource& current_source = *revalidation.source;
++  if (current_source.item_id != source_.item_id ||
++      current_source.kind != source_.kind) {
++    return Finish(SidebarDragOutcome::kRejectedSourceChanged);
++  }
++  if (current_source.context != source_.context ||
++      preview_->context != source_.context ||
++      revalidation.target_context != preview_->context) {
++    return Finish(SidebarDragOutcome::kRejectedContextMismatch);
++  }
++  if (current_source.placement != source_.placement) {
++    return Finish(SidebarDragOutcome::kRejectedSourceChanged);
++  }
++
++  const SidebarItemPlacement& target = preview_->placement;
++  if (!revalidation.target_section_accepts_source ||
++      (!target.parent_id.empty() &&
++       (!revalidation.target_parent_exists ||
++        !revalidation.target_parent_accepts_source)) ||
++      (!target.before_id.empty() && !revalidation.before_id_is_direct_child) ||
++      target.before_id == source_.item_id) {
++    return Finish(SidebarDragOutcome::kRejectedInvalidTarget);
++  }
++  if (source_.kind == SidebarItemKind::kFolder &&
++      (target.parent_id == source_.item_id ||
++       revalidation.target_parent_is_source_or_descendant)) {
++    return Finish(SidebarDragOutcome::kRejectedFolderCycle);
++  }
++
++  const SidebarDragAction action =
++      ClassifyAction(current_source.placement, target);
++  if (action == SidebarDragAction::kNone) {
++    return Finish(SidebarDragOutcome::kNoOp);
++  }
++
++  active_ = false;
++  return {.outcome = SidebarDragOutcome::kCommitted,
++          .command = SidebarDragCommand{
++              .action = action, .source = source_, .target = *preview_}};
++}
++
++// static
++SidebarDragAction SidebarDragTransaction::ClassifyAction(
++    const SidebarItemPlacement& source,
++    const SidebarItemPlacement& target) {
++  if (source.section != target.section) {
++    return target.section == SidebarSection::kPins ? SidebarDragAction::kPin
++                                                   : SidebarDragAction::kUnpin;
++  }
++  if (source.parent_id != target.parent_id) {
++    return SidebarDragAction::kReparent;
++  }
++  if (source.before_id != target.before_id) {
++    return SidebarDragAction::kReorder;
++  }
++  return SidebarDragAction::kNone;
++}
++
++SidebarDragResult SidebarDragTransaction::Finish(SidebarDragOutcome outcome) {
++  active_ = false;
++  return {.outcome = outcome};
++}
++
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_sidebar_drag_transaction.h b/chrome/browser/ui/helium/helium_sidebar_drag_transaction.h
+new file mode 100644
+index 0000000..ac00238
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_drag_transaction.h
+@@ -0,0 +1,160 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_DRAG_TRANSACTION_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_DRAG_TRANSACTION_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++
++namespace helium {
++
++// Strong, opaque identity tokens prevent a browser identity from being used as
++// a Space identity (and vice versa). Their values are owned by the controller.
++struct SidebarSpaceToken {
++  uint64_t value = 0;
++  bool operator==(const SidebarSpaceToken&) const = default;
++};
++
++struct SidebarBrowserToken {
++  uint64_t value = 0;
++  bool operator==(const SidebarBrowserToken&) const = default;
++};
++
++struct SidebarDragContext {
++  SidebarSpaceToken space;
++  SidebarBrowserToken browser;
++  bool operator==(const SidebarDragContext&) const = default;
++};
++
++enum class SidebarItemKind {
++  kTab,
++  kPin,
++  kFolder,
++};
++
++enum class SidebarSection {
++  kPins,
++  kTabs,
++};
++
++// A placement is expressed after logically removing the source item. An empty
++// parent_id identifies the section root. An empty before_id appends to the
++// parent.
++struct SidebarItemPlacement {
++  SidebarSection section = SidebarSection::kTabs;
++  std::string parent_id;
++  std::string before_id;
++  bool operator==(const SidebarItemPlacement&) const = default;
++};
++
++// This identity is stable for one pointer gesture. It intentionally contains
++// no view, TabInterface, or WebContents identity.
++struct SidebarDragSource {
++  std::string item_id;
++  SidebarItemKind kind = SidebarItemKind::kTab;
++  SidebarDragContext context;
++  SidebarItemPlacement placement;
++  bool operator==(const SidebarDragSource&) const = default;
++};
++
++struct SidebarDropIntent {
++  SidebarDragContext context;
++  SidebarItemPlacement placement;
++  bool operator==(const SidebarDropIntent&) const = default;
++};
++
++enum class SidebarDragAction {
++  kNone,
++  kReorder,
++  kReparent,
++  kPin,
++  kUnpin,
++};
++
++// The controller constructs this snapshot immediately before Commit(). The
++// transaction uses it only for validation and never mutates its source model.
++struct SidebarDragRevalidation {
++  // A missing source means it disappeared during the gesture.
++  std::optional<SidebarDragSource> source;
++
++  // The currently active destination identities. These must still match the
++  // preview intent and the source context.
++  SidebarDragContext target_context;
++
++  // Compatibility is supplied explicitly from the current projection. In
++  // particular, a folder cannot cross the section boundary unless the
++  // controller marks the target section as accepting it.
++  bool target_section_accepts_source = false;
++  bool target_parent_accepts_source = false;
++
++  // The root parent and append position need no ID lookup. These inputs apply
++  // when the corresponding destination IDs are non-empty.
++  bool target_parent_exists = true;
++  bool before_id_is_direct_child = false;
++
++  // Set after checking the current folder tree, rather than relying on the
++  // tree that existed when the drag began.
++  bool target_parent_is_source_or_descendant = false;
++};
++
++struct SidebarDragCommand {
++  SidebarDragAction action = SidebarDragAction::kNone;
++  SidebarDragSource source;
++  SidebarDropIntent target;
++  bool operator==(const SidebarDragCommand&) const = default;
++};
++
++enum class SidebarDragOutcome {
++  kCommitted,
++  kCancelled,
++  kNoOp,
++  kRejectedFinished,
++  kRejectedNoPreview,
++  kRejectedContextMismatch,
++  kRejectedSourceMissing,
++  kRejectedSourceChanged,
++  kRejectedInvalidTarget,
++  kRejectedFolderCycle,
++};
++
++struct SidebarDragResult {
++  SidebarDragOutcome outcome = SidebarDragOutcome::kRejectedNoPreview;
++  std::optional<SidebarDragCommand> command;
++  bool operator==(const SidebarDragResult&) const = default;
++};
++
++// Models one sidebar drag from its stable source through any number of preview
++// updates to exactly one terminal cancel, no-op, rejection, or semantic
++// command. Executing a command remains the controller's responsibility.
++class SidebarDragTransaction {
++ public:
++  explicit SidebarDragTransaction(SidebarDragSource source);
++  ~SidebarDragTransaction();
++
++  SidebarDragTransaction(const SidebarDragTransaction&) = delete;
++  SidebarDragTransaction& operator=(const SidebarDragTransaction&) = delete;
++
++  bool UpdatePreview(SidebarDropIntent intent);
++  bool is_active() const { return active_; }
++  bool has_preview() const { return preview_.has_value(); }
++  SidebarDragAction preview_action() const;
++
++  SidebarDragResult Cancel();
++  SidebarDragResult Commit(const SidebarDragRevalidation& revalidation);
++
++ private:
++  static SidebarDragAction ClassifyAction(const SidebarItemPlacement& source,
++                                          const SidebarItemPlacement& target);
++  SidebarDragResult Finish(SidebarDragOutcome outcome);
++
++  const SidebarDragSource source_;
++  std::optional<SidebarDropIntent> preview_;
++  bool active_ = true;
++};
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_DRAG_TRANSACTION_H_
+diff --git a/chrome/browser/ui/helium/helium_sidebar_drag_transaction_unittest.cc b/chrome/browser/ui/helium/helium_sidebar_drag_transaction_unittest.cc
+new file mode 100644
+index 0000000..21c03a3
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_drag_transaction_unittest.cc
+@@ -0,0 +1,231 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_sidebar_drag_transaction.h"
++
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace helium {
++namespace {
++
++constexpr SidebarDragContext kContext = {
++    .space = SidebarSpaceToken{.value = 10},
++    .browser = SidebarBrowserToken{.value = 20}};
++
++SidebarDragSource Source(SidebarItemKind kind = SidebarItemKind::kTab,
++                         SidebarSection section = SidebarSection::kTabs,
++                         std::string parent_id = {},
++                         std::string before_id = "next") {
++  return {.item_id = "source",
++          .kind = kind,
++          .context = kContext,
++          .placement = {.section = section,
++                        .parent_id = std::move(parent_id),
++                        .before_id = std::move(before_id)}};
++}
++
++SidebarDropIntent Target(SidebarSection section,
++                         std::string parent_id = {},
++                         std::string before_id = {}) {
++  return {.context = kContext,
++          .placement = {.section = section,
++                        .parent_id = std::move(parent_id),
++                        .before_id = std::move(before_id)}};
++}
++
++SidebarDragRevalidation ValidRevalidation(const SidebarDragSource& source) {
++  return {.source = source,
++          .target_context = kContext,
++          .target_section_accepts_source = true,
++          .target_parent_accepts_source = true,
++          .before_id_is_direct_child = true};
++}
++
++TEST(SidebarDragTransactionTest, CommitsExactlyOneSemanticResult) {
++  const SidebarDragSource source = Source();
++  SidebarDragTransaction transaction(source);
++  const SidebarDropIntent target =
++      Target(SidebarSection::kPins, "folder", "pin-after");
++  ASSERT_TRUE(transaction.UpdatePreview(target));
++
++  const SidebarDragResult result =
++      transaction.Commit(ValidRevalidation(source));
++
++  ASSERT_EQ(SidebarDragOutcome::kCommitted, result.outcome);
++  ASSERT_TRUE(result.command);
++  EXPECT_EQ(SidebarDragAction::kPin, result.command->action);
++  EXPECT_EQ(source, result.command->source);
++  EXPECT_EQ(target, result.command->target);
++  EXPECT_FALSE(transaction.is_active());
++
++  const SidebarDragResult second =
++      transaction.Commit(ValidRevalidation(source));
++  EXPECT_EQ(SidebarDragOutcome::kRejectedFinished, second.outcome);
++  EXPECT_FALSE(second.command);
++}
++
++TEST(SidebarDragTransactionTest, CancelProducesNoCommandAndIsTerminal) {
++  const SidebarDragSource source = Source();
++  SidebarDragTransaction transaction(source);
++  ASSERT_TRUE(transaction.UpdatePreview(Target(SidebarSection::kPins)));
++
++  const SidebarDragResult cancelled = transaction.Cancel();
++
++  EXPECT_EQ(SidebarDragOutcome::kCancelled, cancelled.outcome);
++  EXPECT_FALSE(cancelled.command);
++  EXPECT_FALSE(transaction.is_active());
++  EXPECT_FALSE(transaction.UpdatePreview(Target(SidebarSection::kTabs)));
++  EXPECT_EQ(SidebarDragOutcome::kRejectedFinished,
++            transaction.Commit(ValidRevalidation(source)).outcome);
++}
++
++TEST(SidebarDragTransactionTest, ExactPlacementIsNoOp) {
++  const SidebarDragSource source =
++      Source(SidebarItemKind::kPin, SidebarSection::kPins, "folder", "next");
++  SidebarDragTransaction transaction(source);
++  ASSERT_TRUE(transaction.UpdatePreview(
++      Target(SidebarSection::kPins, "folder", "next")));
++
++  const SidebarDragResult result =
++      transaction.Commit(ValidRevalidation(source));
++
++  EXPECT_EQ(SidebarDragOutcome::kNoOp, result.outcome);
++  EXPECT_FALSE(result.command);
++  EXPECT_FALSE(transaction.is_active());
++}
++
++TEST(SidebarDragTransactionTest, RejectsSpaceAndBrowserMismatches) {
++  const SidebarDragSource source = Source();
++
++  SidebarDragTransaction wrong_space(source);
++  SidebarDropIntent space_target = Target(SidebarSection::kPins);
++  space_target.context.space.value++;
++  ASSERT_TRUE(wrong_space.UpdatePreview(space_target));
++  EXPECT_EQ(SidebarDragOutcome::kRejectedContextMismatch,
++            wrong_space.Commit(ValidRevalidation(source)).outcome);
++
++  SidebarDragTransaction wrong_browser(source);
++  SidebarDropIntent browser_target = Target(SidebarSection::kPins);
++  browser_target.context.browser.value++;
++  ASSERT_TRUE(wrong_browser.UpdatePreview(browser_target));
++  EXPECT_EQ(SidebarDragOutcome::kRejectedContextMismatch,
++            wrong_browser.Commit(ValidRevalidation(source)).outcome);
++
++  SidebarDragTransaction changed_destination(source);
++  ASSERT_TRUE(changed_destination.UpdatePreview(Target(SidebarSection::kPins)));
++  SidebarDragRevalidation changed_context = ValidRevalidation(source);
++  changed_context.target_context.browser.value++;
++  EXPECT_EQ(SidebarDragOutcome::kRejectedContextMismatch,
++            changed_destination.Commit(changed_context).outcome);
++}
++
++TEST(SidebarDragTransactionTest, RejectsSourceDisappearanceAtCommit) {
++  SidebarDragTransaction transaction(Source());
++  ASSERT_TRUE(transaction.UpdatePreview(Target(SidebarSection::kPins)));
++  SidebarDragRevalidation revalidation = {.source = std::nullopt,
++                                          .target_context = kContext};
++
++  const SidebarDragResult result = transaction.Commit(revalidation);
++
++  EXPECT_EQ(SidebarDragOutcome::kRejectedSourceMissing, result.outcome);
++  EXPECT_FALSE(result.command);
++}
++
++TEST(SidebarDragTransactionTest, RejectsFolderCycleFromCurrentTreeInput) {
++  const SidebarDragSource source =
++      Source(SidebarItemKind::kFolder, SidebarSection::kPins);
++  SidebarDragTransaction transaction(source);
++  ASSERT_TRUE(transaction.UpdatePreview(
++      Target(SidebarSection::kPins, "descendant-folder")));
++  SidebarDragRevalidation revalidation = ValidRevalidation(source);
++  revalidation.target_parent_is_source_or_descendant = true;
++
++  const SidebarDragResult result = transaction.Commit(revalidation);
++
++  EXPECT_EQ(SidebarDragOutcome::kRejectedFolderCycle, result.outcome);
++  EXPECT_FALSE(result.command);
++}
++
++TEST(SidebarDragTransactionTest,
++     RejectsFolderSectionConversionWithoutExplicitAcceptance) {
++  const SidebarDragSource source =
++      Source(SidebarItemKind::kFolder, SidebarSection::kPins);
++  SidebarDragTransaction transaction(source);
++  ASSERT_TRUE(transaction.UpdatePreview(Target(SidebarSection::kTabs)));
++  SidebarDragRevalidation revalidation = ValidRevalidation(source);
++  revalidation.target_section_accepts_source = false;
++
++  const SidebarDragResult result = transaction.Commit(revalidation);
++
++  EXPECT_EQ(SidebarDragOutcome::kRejectedInvalidTarget, result.outcome);
++  EXPECT_FALSE(result.command);
++
++  SidebarDragTransaction accepted(source);
++  ASSERT_TRUE(accepted.UpdatePreview(Target(SidebarSection::kTabs)));
++  const SidebarDragResult accepted_result =
++      accepted.Commit(ValidRevalidation(source));
++  ASSERT_EQ(SidebarDragOutcome::kCommitted, accepted_result.outcome);
++  ASSERT_TRUE(accepted_result.command);
++  EXPECT_EQ(SidebarDragAction::kUnpin, accepted_result.command->action);
++}
++
++TEST(SidebarDragTransactionTest, RejectsParentFromWrongSection) {
++  const SidebarDragSource source =
++      Source(SidebarItemKind::kPin, SidebarSection::kPins);
++  SidebarDragTransaction transaction(source);
++  ASSERT_TRUE(transaction.UpdatePreview(
++      Target(SidebarSection::kPins, "tabs-section-group")));
++  SidebarDragRevalidation revalidation = ValidRevalidation(source);
++  revalidation.target_parent_accepts_source = false;
++
++  const SidebarDragResult result = transaction.Commit(revalidation);
++
++  EXPECT_EQ(SidebarDragOutcome::kRejectedInvalidTarget, result.outcome);
++  EXPECT_FALSE(result.command);
++}
++
++TEST(SidebarDragTransactionTest, RejectsBeforeItemOutsideTargetParent) {
++  const SidebarDragSource source =
++      Source(SidebarItemKind::kPin, SidebarSection::kPins);
++  SidebarDragTransaction transaction(source);
++  ASSERT_TRUE(transaction.UpdatePreview(
++      Target(SidebarSection::kPins, "folder", "foreign-child")));
++  SidebarDragRevalidation revalidation = ValidRevalidation(source);
++  revalidation.before_id_is_direct_child = false;
++
++  const SidebarDragResult result = transaction.Commit(revalidation);
++
++  EXPECT_EQ(SidebarDragOutcome::kRejectedInvalidTarget, result.outcome);
++  EXPECT_FALSE(result.command);
++}
++
++TEST(SidebarDragTransactionTest, ClassifiesSectionAndTreeChanges) {
++  SidebarDragTransaction pin(Source());
++  ASSERT_TRUE(pin.UpdatePreview(Target(SidebarSection::kPins)));
++  EXPECT_EQ(SidebarDragAction::kPin, pin.preview_action());
++
++  SidebarDragTransaction unpin(
++      Source(SidebarItemKind::kPin, SidebarSection::kPins));
++  ASSERT_TRUE(unpin.UpdatePreview(Target(SidebarSection::kTabs)));
++  EXPECT_EQ(SidebarDragAction::kUnpin, unpin.preview_action());
++
++  SidebarDragTransaction reparent(
++      Source(SidebarItemKind::kPin, SidebarSection::kPins, "old-parent"));
++  ASSERT_TRUE(
++      reparent.UpdatePreview(Target(SidebarSection::kPins, "new-parent")));
++  EXPECT_EQ(SidebarDragAction::kReparent, reparent.preview_action());
++
++  SidebarDragTransaction reorder(
++      Source(SidebarItemKind::kPin, SidebarSection::kPins, "parent", "old"));
++  ASSERT_TRUE(
++      reorder.UpdatePreview(Target(SidebarSection::kPins, "parent", "new")));
++  EXPECT_EQ(SidebarDragAction::kReorder, reorder.preview_action());
++}
++
++}  // namespace
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.cc b/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.cc
+new file mode 100644
+index 0000000..6d3a53d
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.cc
+@@ -0,0 +1,71 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.h"
++
++#include <utility>
++
++namespace helium {
++
++SidebarNativeTabDragSession::SidebarNativeTabDragSession(
++    SidebarNativeTabContext source_context,
++    bool source_is_single_eligible_tab)
++    : source_context_(std::move(source_context)),
++      source_was_single_eligible_tab_(source_is_single_eligible_tab) {}
++
++SidebarNativeTabDragSession::~SidebarNativeTabDragSession() = default;
++
++bool SidebarNativeTabDragSession::UpdatePinIntent(
++    SidebarNativeTabPinIntent intent) {
++  if (!active_ || invalidated_ || !source_was_single_eligible_tab_ ||
++      !source_context_.valid() || intent.context != source_context_ ||
++      intent.placement.section != SidebarSection::kPins) {
++    intent_.reset();
++    return false;
++  }
++  intent_ = std::move(intent);
++  return true;
++}
++
++void SidebarNativeTabDragSession::ClearIntent() {
++  intent_.reset();
++}
++
++void SidebarNativeTabDragSession::Invalidate() {
++  intent_.reset();
++  invalidated_ = true;
++}
++
++std::optional<SidebarNativeTabPinCommand>
++SidebarNativeTabDragSession::Complete(
++    bool successful_drop,
++    const SidebarNativeTabContext& final_context,
++    bool source_is_still_single_eligible_tab) {
++  if (!active_) {
++    return std::nullopt;
++  }
++  active_ = false;
++
++  if (!successful_drop || invalidated_ || !source_was_single_eligible_tab_ ||
++      !source_is_still_single_eligible_tab || !intent_ ||
++      final_context != source_context_ || intent_->context != source_context_ ||
++      intent_->placement.section != SidebarSection::kPins) {
++    intent_.reset();
++    return std::nullopt;
++  }
++
++  SidebarNativeTabPinCommand command{
++      .source_context = source_context_, .placement = intent_->placement};
++  intent_.reset();
++  return command;
++}
++
++bool ShouldStartWholeWindowDragImmediately(
++    bool is_dragging_every_tab,
++    const SidebarNativeTabDragSession* sidebar_session) {
++  return is_dragging_every_tab &&
++         (!sidebar_session || !sidebar_session->accepts_intent());
++}
++
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.h b/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.h
+new file mode 100644
+index 0000000..da74da0
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.h
+@@ -0,0 +1,92 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_NATIVE_TAB_DRAG_SESSION_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_NATIVE_TAB_DRAG_SESSION_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++
++#include "chrome/browser/ui/helium/helium_sidebar_drag_transaction.h"
++
++namespace helium {
++
++// A concrete browser and Space identity captured before Chromium starts moving
++// any tab or view. SessionID values are process-session identities, while the
++// Space id is durable profile data.
++struct SidebarNativeTabContext {
++  int32_t browser_session_id = 0;
++  std::string space_id;
++
++  bool valid() const { return browser_session_id > 0 && !space_id.empty(); }
++  bool operator==(const SidebarNativeTabContext&) const = default;
++};
++
++struct SidebarNativeTabPinIntent {
++  SidebarNativeTabContext context;
++  SidebarItemPlacement placement;
++
++  bool operator==(const SidebarNativeTabPinIntent&) const = default;
++};
++
++struct SidebarNativeTabPinCommand {
++  SidebarNativeTabContext source_context;
++  SidebarItemPlacement placement;
++
++  bool operator==(const SidebarNativeTabPinCommand&) const = default;
++};
++
++// Owns the value-only Pin intent for one ordinary native-tab drag. Chromium
++// continues to own and animate the TabView in its ordinary tab container.
++class SidebarNativeTabDragSession {
++ public:
++  SidebarNativeTabDragSession(SidebarNativeTabContext source_context,
++                              bool source_is_single_eligible_tab);
++  ~SidebarNativeTabDragSession();
++
++  SidebarNativeTabDragSession(const SidebarNativeTabDragSession&) = delete;
++  SidebarNativeTabDragSession& operator=(const SidebarNativeTabDragSession&) =
++      delete;
++
++  bool UpdatePinIntent(SidebarNativeTabPinIntent intent);
++  void ClearIntent();
++  void Invalidate();
++
++  std::optional<SidebarNativeTabPinCommand> Complete(
++      bool successful_drop,
++      const SidebarNativeTabContext& final_context,
++      bool source_is_still_single_eligible_tab);
++
++  bool active() const { return active_; }
++  bool has_intent() const { return intent_.has_value(); }
++  bool invalidated() const { return invalidated_; }
++  bool accepts_intent() const {
++    return active_ && !invalidated_ && source_was_single_eligible_tab_ &&
++           source_context_.valid();
++  }
++  const SidebarNativeTabContext& source_context() const {
++    return source_context_;
++  }
++
++ private:
++  const SidebarNativeTabContext source_context_;
++  const bool source_was_single_eligible_tab_;
++  std::optional<SidebarNativeTabPinIntent> intent_;
++  bool active_ = true;
++  bool invalidated_ = false;
++};
++
++// An eligible sidebar conversion must begin as a native tab drag even when it
++// is the only tab in the window. The pointer cannot express a Pin destination
++// until after Chromium's initial drag threshold has been crossed. If it later
++// leaves the sidebar, the native drag path still promotes it to a whole-window
++// drag.
++bool ShouldStartWholeWindowDragImmediately(
++    bool is_dragging_every_tab,
++    const SidebarNativeTabDragSession* sidebar_session);
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_NATIVE_TAB_DRAG_SESSION_H_
+diff --git a/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session_unittest.cc b/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session_unittest.cc
+new file mode 100644
+index 0000000..4031bec
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session_unittest.cc
+@@ -0,0 +1,113 @@
++// Copyright 2026 The Helium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.h"
++
++#include <utility>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace helium {
++namespace {
++
++SidebarNativeTabContext Context(int browser_session_id = 12,
++                                std::string space_id = "space-a") {
++  return {.browser_session_id = browser_session_id,
++          .space_id = std::move(space_id)};
++}
++
++SidebarNativeTabPinIntent Intent(
++    SidebarNativeTabContext context = Context(),
++    std::string parent_id = "folder",
++    std::string before_id = "next") {
++  return {.context = std::move(context),
++          .placement = {.section = SidebarSection::kPins,
++                        .parent_id = std::move(parent_id),
++                        .before_id = std::move(before_id)}};
++}
++
++TEST(SidebarNativeTabDragSessionTest, CommitsSameWindowSameSpacePinDrop) {
++  SidebarNativeTabDragSession session(Context(), true);
++  ASSERT_TRUE(session.UpdatePinIntent(Intent()));
++
++  const auto command = session.Complete(true, Context(), true);
++
++  ASSERT_TRUE(command);
++  EXPECT_EQ(command->source_context, Context());
++  EXPECT_EQ(command->placement, Intent().placement);
++}
++
++TEST(SidebarNativeTabDragSessionTest, ClearIntentMakesDropANoOp) {
++  SidebarNativeTabDragSession session(Context(), true);
++  ASSERT_TRUE(session.UpdatePinIntent(Intent()));
++  session.ClearIntent();
++
++  EXPECT_FALSE(session.Complete(true, Context(), true));
++}
++
++TEST(SidebarNativeTabDragSessionTest, RejectsDifferentBrowserOrSpace) {
++  SidebarNativeTabDragSession session(Context(), true);
++
++  EXPECT_FALSE(session.UpdatePinIntent(Intent(Context(13))));
++  EXPECT_FALSE(session.UpdatePinIntent(Intent(Context(12, "space-b"))));
++  EXPECT_FALSE(session.has_intent());
++}
++
++TEST(SidebarNativeTabDragSessionTest, DetachInvalidatesEntireSession) {
++  SidebarNativeTabDragSession session(Context(), true);
++  ASSERT_TRUE(session.UpdatePinIntent(Intent()));
++  session.Invalidate();
++
++  EXPECT_TRUE(session.invalidated());
++  EXPECT_FALSE(session.UpdatePinIntent(Intent()));
++  EXPECT_FALSE(session.Complete(true, Context(), true));
++}
++
++TEST(SidebarNativeTabDragSessionTest, RejectsFinalContextTransfer) {
++  SidebarNativeTabDragSession different_window(Context(), true);
++  ASSERT_TRUE(different_window.UpdatePinIntent(Intent()));
++  EXPECT_FALSE(different_window.Complete(true, Context(13), true));
++
++  SidebarNativeTabDragSession different_space(Context(), true);
++  ASSERT_TRUE(different_space.UpdatePinIntent(Intent()));
++  EXPECT_FALSE(
++      different_space.Complete(true, Context(12, "space-b"), true));
++}
++
++TEST(SidebarNativeTabDragSessionTest, RejectsCancelledAndIneligibleDrops) {
++  SidebarNativeTabDragSession cancelled(Context(), true);
++  ASSERT_TRUE(cancelled.UpdatePinIntent(Intent()));
++  EXPECT_FALSE(cancelled.Complete(false, Context(), true));
++
++  SidebarNativeTabDragSession multi(Context(), false);
++  EXPECT_FALSE(multi.UpdatePinIntent(Intent()));
++  EXPECT_FALSE(multi.Complete(true, Context(), true));
++
++  SidebarNativeTabDragSession changed(Context(), true);
++  ASSERT_TRUE(changed.UpdatePinIntent(Intent()));
++  EXPECT_FALSE(changed.Complete(true, Context(), false));
++}
++
++TEST(SidebarNativeTabDragSessionTest, CompletionIsTerminal) {
++  SidebarNativeTabDragSession session(Context(), true);
++  ASSERT_TRUE(session.UpdatePinIntent(Intent()));
++  ASSERT_TRUE(session.Complete(true, Context(), true));
++
++  EXPECT_FALSE(session.UpdatePinIntent(Intent()));
++  EXPECT_FALSE(session.Complete(true, Context(), true));
++}
++
++TEST(SidebarNativeTabDragSessionTest,
++     EligibleSessionDefersImmediateWholeWindowDrag) {
++  SidebarNativeTabDragSession eligible(Context(), true);
++  EXPECT_FALSE(ShouldStartWholeWindowDragImmediately(true, &eligible));
++
++  SidebarNativeTabDragSession ineligible(Context(), false);
++  EXPECT_TRUE(ShouldStartWholeWindowDragImmediately(true, &ineligible));
++  EXPECT_TRUE(ShouldStartWholeWindowDragImmediately(true, nullptr));
++  EXPECT_FALSE(ShouldStartWholeWindowDragImmediately(false, nullptr));
++}
++
++}  // namespace
++}  // namespace helium
+diff --git a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+index 2653abc..93f893c 100644
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -142,10 +142,19 @@ void DraggedTabsContainer::ApplyUpdatesForDragPositionChange() {
+ 
+   auto* scroll_view = GetScrollViewForContainer();
+   CHECK(scroll_view);
+-  scroll_handler_.OnDraggedTabPositionUpdated(
+-      *scroll_view, views::View::ConvertRectToTarget(
+-                        base::to_address(host_view_), scroll_view,
+-                        dragged_bounds_in_container));
++  if (GetDragHandler().GetPersistentTabDropTarget() ==
++      PersistentTabDropTarget::kPin) {
++    // An ordinary TabView stays in this native container while a Pins drop is
++    // only semantic intent. Its out-of-container bounds must not drive this
++    // container's auto-scroll timer or hovering over Pins will scroll the
++    // shared sidebar all the way to its top.
++    scroll_handler_.StopScrolling(*scroll_view);
++  } else {
++    scroll_handler_.OnDraggedTabPositionUpdated(
++        *scroll_view, views::View::ConvertRectToTarget(
++                          base::to_address(host_view_), scroll_view,
++                          dragged_bounds_in_container));
++  }
+ 
+   UpdateDraggingViewTransforms(point_in_container);
+ 
+@@ -157,6 +166,7 @@ void DraggedTabsContainer::OnTabDragExited(const gfx::Point& point_in_screen) {
+   auto* scroll_view = GetScrollViewForContainer();
+   CHECK(scroll_view);
+   scroll_handler_.StopScrolling(*scroll_view);
++  OnTabDragPresentationEnded();
+ }
+ 
+ void DraggedTabsContainer::OnTabDragEnded() {
+@@ -169,6 +179,7 @@ void DraggedTabsContainer::OnTabDragEnded() {
+   auto* scroll_view = GetScrollViewForContainer();
+   CHECK(scroll_view);
+   scroll_handler_.StopScrolling(*scroll_view);
++  OnTabDragPresentationEnded();
+ }
+ 
+ bool DraggedTabsContainer::CanDropTab() {
+@@ -283,9 +294,14 @@ void DraggedTabsContainer::InitializeDragStartAnimation(
+   const auto* source_dragged_view = drag_handler.GetDraggedViewForAttachedView(
+       controller.GetSessionData().source_view_drag_data()->attached_view);
+ 
++  const auto source = dragging_views_.find(source_dragged_view);
++  if (source == dragging_views_.end()) {
++    return;
++  }
++
+   const auto source_view_target_position = GetDraggingViewPositionForBounds(
+       source_dragged_view, dragged_bounds_in_container,
+-      dragging_views_.at(source_dragged_view).offset);
++      source->second.offset);
+ 
+   // Build the map of dragging views to their offset between their position at
+   // the start of the drag, and the position they're expected to be at this
+diff --git a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
+index 486ab6c..36ba03d 100644
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
+@@ -127,6 +127,10 @@ class DraggedTabsContainer : public TabDragTarget,
+ 
+   tabs::VerticalTabStripCollapseState GetTabStripCollapseState() const;
+ 
++  // Clears product-specific drag presentation when the drag leaves or ends.
++  // Most containers have no additional presentation to clear.
++  virtual void OnTabDragPresentationEnded() {}
++
+  private:
+   // Returns the scroll view for the container.
+   virtual views::ScrollView* GetScrollViewForContainer() const = 0;
+diff --git a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+index 5245aea..089fcb2 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -12,6 +12,7 @@
+ #include "base/functional/bind.h"
+ #include "base/notreached.h"
+ #include "base/types/to_address.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/ui_features.h"
+@@ -31,6 +32,7 @@
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+ #include "components/tab_groups/tab_group_id.h"
++#include "components/tabs/public/pin_tab_collection.h"
+ #include "components/tabs/public/split_tab_collection.h"
+ #include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_collection.h"
+@@ -38,6 +40,7 @@
+ #include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_group_tab_collection.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "components/tabs/public/tab_strip_collection.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/base/class_property.h"
+ #include "ui/base/clipboard/clipboard_constants.h"
+@@ -86,9 +89,16 @@ gfx::Range GetContainerRange(const TabCollectionNode& container_node,
+       return TabGroupDataFromNode(container_node).ListTabs();
+     case TabCollectionNode::Type::PINNED:
+       return gfx::Range(0, tab_strip_model.IndexOfFirstNonPinnedTab());
+-    case TabCollectionNode::Type::UNPINNED:
++    case TabCollectionNode::Type::PIN:
+       return gfx::Range(tab_strip_model.IndexOfFirstNonPinnedTab(),
++                        tab_strip_model.IndexOfFirstUnpinnedTab());
++    case TabCollectionNode::Type::UNPINNED:
++      return gfx::Range(tab_strip_model.IndexOfFirstUnpinnedTab(),
+                         tab_strip_model.count());
++    case TabCollectionNode::Type::FOLDER:
++      // Folder drops use the folder's own tab range via group-like handling
++      // elsewhere; treat as empty here.
++      return gfx::Range();
+     default:
+       NOTREACHED();
+   }
+@@ -191,6 +201,17 @@ void TabDragHandler::InitializeDrag(
+                              EventSourceFromEvent(event)) ==
+       TabDragController::Liveness::kDeleted) {
+     ResetDragState();
++    return;
++  }
++  for (const TabDragData& data :
++       drag_controller_->GetSessionData().tab_drag_data_) {
++    tabs::TabInterface* tab =
++        data.contents ? tabs::TabInterface::GetFromContents(data.contents)
++                      : nullptr;
++    if (tab && helium::IsPersistentItemTab(tab)) {
++      persistent_tab_drop_location_.target = PersistentTabDropTarget::kPin;
++      helium::SetPersistentItemTabDragInProgress(tab, true);
++    }
+   }
+ }
+ 
+@@ -312,7 +333,6 @@ bool TabDragHandler::ContinueDrag(views::View& event_source_view,
+   }
+   gfx::Point screen_location(event.location());
+   ConvertPointToScreen(&event_source_view, &screen_location);
+-
+   // Dragging may start a blocking loop, which may allow this to be destroyed.
+   auto ref = weak_factory_.GetWeakPtr();
+   auto liveness = drag_controller_->Drag(screen_location);
+@@ -348,6 +368,34 @@ void TabDragHandler::EndDrag(EndDragReason reason) {
+ 
+ void TabDragHandler::HandleDraggedTabsIntoNode(const TabCollectionNode& node) {
+   CHECK(drag_controller_);
++  auto* strip = static_cast<tabs::TabStripCollection*>(
++      const_cast<tabs::TabCollection*>(tab_strip_model_->Root()));
++  if (node.type() == TabCollectionNode::Type::PIN) {
++    for (const TabDragData& data :
++         drag_controller_->GetSessionData().tab_drag_data_) {
++      tabs::TabInterface* tab =
++          data.contents ? tabs::TabInterface::GetFromContents(data.contents)
++                        : nullptr;
++      if (tab && !strip->IsPinTab(tab) && !tab->IsPinned() && !tab->IsSplit() &&
++          !tab->GetGroup()) {
++        tab_strip_model_->MoveTabToPin(tab);
++      }
++    }
++    return;
++  }
++  if (node.type() == TabCollectionNode::Type::UNPINNED &&
++      IsDraggingPersistentPinTabs()) {
++    for (const TabDragData& data :
++         drag_controller_->GetSessionData().tab_drag_data_) {
++      tabs::TabInterface* tab =
++          data.contents ? tabs::TabInterface::GetFromContents(data.contents)
++                        : nullptr;
++      if (tab && strip->IsPinTab(tab)) {
++        tab_strip_model_->MoveTabFromPin(tab);
++      }
++    }
++    return;
++  }
+   const auto& drag_session_data = drag_controller_->GetSessionData();
+ 
+   // Tabs are pinned as they enter the pinned tabs, and unpinned as they leave
+@@ -449,6 +497,19 @@ bool TabDragHandler::IsDraggingPinnedTabs() const {
+                      [](const auto& tab_data) { return tab_data.pinned; });
+ }
+ 
++bool TabDragHandler::IsDraggingPersistentPinTabs() const {
++  return drag_controller_ && drag_controller_->IsDraggingPersistentPinTabs();
++}
++
++void TabDragHandler::SetPersistentTabDropTarget(
++    PersistentTabDropLocation location) {
++  persistent_tab_drop_location_ = std::move(location);
++}
++
++PersistentTabDropTarget TabDragHandler::GetPersistentTabDropTarget() const {
++  return persistent_tab_drop_location_.target;
++}
++
+ bool TabDragHandler::IsDraggingGroups() const {
+   if (!drag_controller_) {
+     return false;
+@@ -655,7 +716,8 @@ content::WebContents* TabDragHandler::GetContentsForTab(views::View* view) {
+ }
+ 
+ bool TabDragHandler::IsTabDetachable(const views::View* view) const {
+-  return true;
++  const auto* tab_view = views::AsViewClass<TabView>(view);
++  return !tab_view || !helium::IsPersistentItemTab(tab_view->GetTabInterface());
+ }
+ 
+ void TabDragHandler::SetTabDetached(views::View* view) {}
+@@ -861,8 +923,21 @@ const TabCollectionNode* TabDragHandler::GetNodeForTabGroup(
+ }
+ 
+ void TabDragHandler::ResetDragState() {
++  if (drag_controller_) {
++    for (const TabDragData& data :
++         drag_controller_->GetSessionData().tab_drag_data_) {
++      tabs::TabInterface* tab =
++          data.contents
++              ? tabs::TabInterface::MaybeGetFromContents(data.contents)
++              : nullptr;
++      if (tab) {
++        helium::SetPersistentItemTabDragInProgress(tab, false);
++      }
++    }
++  }
+   drag_controller_.reset();
+   scroll_synchronizers_.clear();
++  persistent_tab_drop_location_ = {};
+ }
+ 
+ bool TabDragHandler::HandleDraggedTabsIntoPosition(
+@@ -870,6 +945,75 @@ bool TabDragHandler::HandleDraggedTabsIntoPosition(
+     const TabCollectionNode* target) {
+   CHECK(drag_controller_);
+ 
++  // The source row keeps animating until mouse-up, but it must stop mutating
++  // its source model as soon as the shared sidebar coordinator classifies the
++  // pointer on the other side of a semantic boundary.
++  if ((container_node.type() == TabCollectionNode::Type::PIN &&
++       persistent_tab_drop_location_.target != PersistentTabDropTarget::kPin) ||
++      (container_node.type() == TabCollectionNode::Type::UNPINNED &&
++       persistent_tab_drop_location_.target != PersistentTabDropTarget::kTab)) {
++    return false;
++  }
++
++  if (container_node.type() == TabCollectionNode::Type::PIN) {
++    auto* strip = static_cast<tabs::TabStripCollection*>(
++        const_cast<tabs::TabCollection*>(tab_strip_model_->Root()));
++    tabs::TabCollection* destination =
++        static_cast<tabs::TabCollection*>(strip->pin_collection());
++    size_t direct_index = destination->ChildCount();
++    if (target) {
++      tabs::ConstChildPtr target_data = target->GetNodeData();
++      if (const auto* target_tab = std::get_if<
++              tabs::ConstDanglingUntriagedTabInterface>(&target_data)) {
++        destination = const_cast<tabs::TabCollection*>(
++            (*target_tab)->GetParentCollection());
++        direct_index =
++            destination
++                ->GetDirectChildIndexOfCollectionContainingTab(*target_tab)
++                .value_or(destination->ChildCount());
++      } else if (const auto* target_collection = std::get_if<
++                     tabs::ConstDanglingUntriagedTabCollection>(&target_data)) {
++        tabs::TabCollection* collection =
++            const_cast<tabs::TabCollection*>(target_collection->get());
++        if (tabs::TabCollection* parent = collection->GetParentCollection()) {
++          destination = parent;
++          direct_index = parent->GetIndexOfCollection(collection)
++                             .value_or(parent->ChildCount());
++        }
++      }
++    }
++
++    bool moved = false;
++    for (const TabDragData& data :
++         drag_controller_->GetSessionData().tab_drag_data_) {
++      tabs::TabInterface* tab =
++          data.contents ? tabs::TabInterface::GetFromContents(data.contents)
++                        : nullptr;
++      if (!tab || !strip->IsPinTab(tab) || tab->IsSplit() || tab->GetGroup()) {
++        continue;
++      }
++      tabs::TabCollection* current_parent =
++          const_cast<tabs::TabCollection*>(tab->GetParentCollection());
++      const size_t current_direct =
++          current_parent == destination
++              ? destination->GetDirectChildIndexOfCollectionContainingTab(tab)
++                    .value_or(destination->ChildCount())
++              : destination->ChildCount();
++      size_t adjusted_index = direct_index;
++      if (current_parent == destination && current_direct < adjusted_index) {
++        --adjusted_index;
++      }
++      if (current_parent == destination && current_direct == adjusted_index) {
++        continue;
++      }
++      tab_strip_model_->MoveTabToPinCollection(tab, destination,
++                                               adjusted_index);
++      direct_index = adjusted_index + 1;
++      moved = true;
++    }
++    return moved;
++  }
++
+   const auto& drag_session_data = drag_controller_->GetSessionData();
+ 
+   auto container_range = GetContainerRange(container_node, *tab_strip_model_);
+diff --git a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+index 518ada9..75ced40 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <set>
++#include <string>
+ #include <vector>
+ 
+ #include "base/callback_list.h"
+@@ -39,6 +40,19 @@ enum class DragPositionHint {
+   kAfter    // The drag is after the drag target.
+ };
+ 
++// The durable sidebar region currently under the pointer. This is deliberately
++// independent of the DraggedTabsContainer that owns the drag presentation.
++enum class PersistentTabDropTarget { kFavorite, kPin, kTab };
++
++// Semantic destination for a sidebar drop. `before_id` is populated for the
++// persistent Pin tree, whose visible rows are not all TabCollectionNodes.
++struct PersistentTabDropLocation {
++  PersistentTabDropTarget target = PersistentTabDropTarget::kTab;
++  std::string parent_id;
++  std::string before_id;
++  int tab_index = -1;
++};
++
+ // Implements a minimal drag context to interact with the central
+ // `TabDragController`.
+ class TabDragHandler : public TabDragContext,
+@@ -86,6 +100,9 @@ class TabDragHandler : public TabDragContext,
+ 
+   // Returns true if there is an ongoing drag that includes a pinned tab.
+   bool IsDraggingPinnedTabs() const;
++  bool IsDraggingPersistentPinTabs() const;
++  void SetPersistentTabDropTarget(PersistentTabDropLocation location);
++  PersistentTabDropTarget GetPersistentTabDropTarget() const;
+ 
+   // Returns true if there is an ongoing drag where a group is being moved.
+   bool IsDraggingGroups() const;
+@@ -202,6 +219,8 @@ class TabDragHandler : public TabDragContext,
+   // Null if this handler is not managing a dragging session.
+   std::unique_ptr<TabDragController> drag_controller_ = nullptr;
+ 
++  PersistentTabDropLocation persistent_tab_drop_location_;
++
+   std::unique_ptr<ExpandOnHoverLock> expand_on_hover_lock_;
+ 
+   std::vector<std::unique_ptr<views::ScrollView::ScopedScrollSynchronizer>>
+diff --git a/chrome/browser/ui/views/tabs/common/tab_strip_utils.cc b/chrome/browser/ui/views/tabs/common/tab_strip_utils.cc
+index 77fecb0..c191b8b 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_utils.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_utils.cc
+@@ -31,6 +31,20 @@ gfx::Rect GetTabStripViewTargetBounds(const views::View* view) {
+   return view_layout ? view_layout->bounds : view->bounds();
+ }
+ 
++std::optional<int> CalculateViewReplacementScrollDelta(
++    const gfx::Rect& old_view_bounds,
++    const gfx::Rect& old_visible_rect,
++    const gfx::Rect& new_view_bounds,
++    const gfx::Rect& new_visible_rect) {
++  if (!old_visible_rect.Intersects(old_view_bounds)) {
++    return std::nullopt;
++  }
++
++  const int old_viewport_y = old_view_bounds.y() - old_visible_rect.y();
++  const int new_viewport_y = new_view_bounds.y() - new_visible_rect.y();
++  return new_viewport_y - old_viewport_y;
++}
++
+ TabStripView* GetTabStripView(views::View* view) {
+   for (views::View* v = view->parent(); v; v = v->parent()) {
+     if (auto* tab_strip = views::AsViewClass<TabStripView>(v)) {
+@@ -40,6 +54,16 @@ TabStripView* GetTabStripView(views::View* view) {
+   return nullptr;
+ }
+ 
++views::ScrollView* GetAncestorScrollView(views::View* view) {
++  for (views::View* current = view; current; current = current->parent()) {
++    if (views::ScrollView* scroll_view =
++            views::ScrollView::GetScrollViewForContents(current)) {
++      return scroll_view;
++    }
++  }
++  return nullptr;
++}
++
+ bool CanScrollAlongAxis(const views::View* view,
+                         TabStripOrientation orientation,
+                         const ui::GestureEvent& event) {
+diff --git a/chrome/browser/ui/views/tabs/common/tab_strip_utils.h b/chrome/browser/ui/views/tabs/common/tab_strip_utils.h
+index d8b0af8..2e2c3ef 100644
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_utils.h
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_utils.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_TAB_STRIP_UTILS_H_
+ #define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_TAB_STRIP_UTILS_H_
+ 
++#include <optional>
++
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+ #include "ui/gfx/geometry/rect.h"
+ 
+@@ -15,6 +17,7 @@ class GestureEvent;
+ }
+ 
+ namespace views {
++class ScrollView;
+ class View;
+ }
+ 
+@@ -24,10 +27,23 @@ class View;
+ // other views the current bounds will be returned.
+ gfx::Rect GetTabStripViewTargetBounds(const views::View* view);
+ 
++// Returns the scroll delta needed to keep a replacement view at the same
++// viewport-relative Y position. A null result means the original row was
++// outside the viewport and normal ensure-visible behavior should be used.
++std::optional<int> CalculateViewReplacementScrollDelta(
++    const gfx::Rect& old_view_bounds,
++    const gfx::Rect& old_visible_rect,
++    const gfx::Rect& new_view_bounds,
++    const gfx::Rect& new_visible_rect);
++
+ // Returns the tab strip view for the provided `view`. Iterates
+ // through the parent hierarchy until a `TabStripView` is found.
+ TabStripView* GetTabStripView(views::View* view);
+ 
++// Returns the ScrollView whose contents contain `view`, allowing intermediate
++// wrapper views between the contents root and `view`.
++views::ScrollView* GetAncestorScrollView(views::View* view);
++
+ // Returns true if the `ScrollView` ancestor of `view` is scrollable along the
+ // primary direction of the given `kGestureScrollBegin` `event`.
+ bool CanScrollAlongAxis(const views::View* view,
+diff --git a/chrome/browser/ui/views/tabs/common/tab_strip_utils_unittest.cc b/chrome/browser/ui/views/tabs/common/tab_strip_utils_unittest.cc
+new file mode 100644
+index 0000000..10e9c12
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_utils_unittest.cc
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/view.h"
++
++TEST(TabStripViewReplacementTest, PreservesVisibleViewportPosition) {
++  const std::optional<int> delta = CalculateViewReplacementScrollDelta(
++      gfx::Rect(0, 120, 100, 40), gfx::Rect(0, 40, 100, 200),
++      gfx::Rect(0, 360, 100, 40), gfx::Rect(0, 240, 100, 200));
++  ASSERT_TRUE(delta);
++  EXPECT_EQ(40, *delta);
++}
++
++TEST(TabStripViewReplacementTest, PreservesPartiallyVisibleViewportPosition) {
++  const std::optional<int> delta = CalculateViewReplacementScrollDelta(
++      gfx::Rect(0, 20, 100, 40), gfx::Rect(0, 40, 100, 200),
++      gfx::Rect(0, 100, 100, 40), gfx::Rect(0, 80, 100, 200));
++  ASSERT_TRUE(delta);
++  EXPECT_EQ(40, *delta);
++}
++
++TEST(TabStripViewReplacementTest, OffscreenViewUsesEnsureVisible) {
++  EXPECT_FALSE(CalculateViewReplacementScrollDelta(
++      gfx::Rect(0, 260, 100, 40), gfx::Rect(0, 40, 100, 200),
++      gfx::Rect(0, 360, 100, 40), gfx::Rect(0, 240, 100, 200)));
++}
++
++TEST(TabStripScrollViewTest, FindsScrollViewThroughWrapperViews) {
++  views::ScrollView scroll_view;
++  auto contents = std::make_unique<views::View>();
++  auto* wrapper = contents->AddChildView(std::make_unique<views::View>());
++  auto* nested_container =
++      wrapper->AddChildView(std::make_unique<views::View>());
++  scroll_view.SetContents(std::move(contents));
++
++  EXPECT_EQ(&scroll_view, GetAncestorScrollView(nested_container));
++}
++
++TEST(TabStripScrollViewTest, ReturnsNullWithoutScrollViewAncestor) {
++  views::View root;
++  auto* nested_container = root.AddChildView(std::make_unique<views::View>());
++
++  EXPECT_EQ(nullptr, GetAncestorScrollView(nested_container));
++}
+diff --git a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+index b7c32b4..d458357 100644
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -4,6 +4,16 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ 
++#include <variant>
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/base_tab_strip_region_view.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
++#include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
++#include "components/tabs/public/tab_strip_collection.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+@@ -307,6 +317,94 @@ int UnpinnedTabContainerView::GetUnconstrainedPreferredWidth() const {
+       ->GetUnconstrainedPreferredWidth();
+ }
+ 
++void UnpinnedTabContainerView::OnTabDragPresentationEnded() {
++  if (TabStripView* tab_strip = GetTabStripView(this)) {
++    for (views::View* parent = tab_strip->parent(); parent;
++         parent = parent->parent()) {
++      if (auto* region = views::AsViewClass<BaseTabStripRegionView>(parent)) {
++        region->ClearTabDragBoundaryPresentation();
++        break;
++      }
++    }
++  }
++}
++
++void UnpinnedTabContainerView::UpdatePersistentTabDragPreview(
++    const gfx::Point& point_in_screen) {
++  const auto children =
++      collection_node_ ? collection_node_->GetDirectChildren()
++                       : TabCollectionNode::ChildViews();
++  size_t insertion_index = children.size();
++  tabs::TabInterface* before_tab =
++      GetTabBeforePersistentDrop(point_in_screen);
++  if (before_tab) {
++    for (size_t index = 0; index < children.size(); ++index) {
++      TabView* tab_view = views::AsViewClass<TabView>(children[index]);
++      if (tab_view && tab_view->GetTabInterface() == before_tab) {
++        insertion_index = index;
++        break;
++      }
++    }
++  }
++  if (external_drop_index_ == insertion_index) {
++    return;
++  }
++  external_drop_index_ = insertion_index;
++  InvalidateLayout();
++}
++
++void UnpinnedTabContainerView::ClearPersistentTabDragPreview() {
++  if (!external_drop_index_) {
++    return;
++  }
++  external_drop_index_.reset();
++  InvalidateLayout();
++}
++
++tabs::TabInterface* UnpinnedTabContainerView::GetTabBeforePersistentDrop(
++    const gfx::Point& point_in_screen) {
++  BrowserView* browser_view =
++      collection_node_ && collection_node_->GetController()
++          ? collection_node_->GetController()->GetBrowserView()
++          : nullptr;
++  BrowserWindowInterface* browser = browser_view ? browser_view->browser() : nullptr;
++  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
++  if (!model) {
++    return nullptr;
++  }
++
++  const gfx::Point point_in_container =
++      views::View::ConvertPointFromScreen(this, point_in_screen);
++  const std::optional<BrowserRootView::DropIndex> drop =
++      GetLinkDropIndex(point_in_container);
++  if (!drop || drop->index < model->IndexOfFirstUnpinnedTab()) {
++    return nullptr;
++  }
++  const auto* strip =
++      model->Root()
++          ? static_cast<const tabs::TabStripCollection*>(model->Root())
++          : nullptr;
++  helium::HeliumSpaceService* service =
++      helium::HeliumSpaceServiceFactory::GetForProfile(browser->GetProfile());
++  if (!strip || !service) {
++    return nullptr;
++  }
++  for (int index = drop->index; index < model->count(); ++index) {
++    tabs::TabInterface* candidate = model->GetTabAtIndex(index);
++    BrowserWindowInterface* candidate_window =
++        candidate ? candidate->GetBrowserWindowInterface() : nullptr;
++    if (!candidate || candidate->GetProfile() != browser->GetProfile() ||
++        candidate->IsPinned() || candidate->IsSplit() ||
++        candidate->GetGroup().has_value() ||
++        service->IsPersistentItemTab(candidate) || strip->IsPinTab(candidate) ||
++        candidate_window != browser) {
++      continue;
++    }
++    return candidate;
++  }
++  return nullptr;
++}
++
+ void UnpinnedTabContainerView::ResetCollectionNode() {
+   collapsed_state_changed_subscription_ = {};
+   collection_node_ = nullptr;
+@@ -321,8 +419,7 @@ views::ScrollView* UnpinnedTabContainerView::GetScrollViewForContainer() const {
+   if (!collection_node_) {
+     return nullptr;
+   }
+-  return views::ScrollView::GetScrollViewForContents(
+-      const_cast<UnpinnedTabContainerView*>(this));
++  return GetAncestorScrollView(const_cast<UnpinnedTabContainerView*>(this));
+ }
+ 
+ void UnpinnedTabContainerView::UpdateTargetLayoutForDrag(
+diff --git a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+index d68f0b3..9960e34 100644
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -22,6 +22,10 @@
+ class TabCollectionNode;
+ class TabGroupView;
+ 
++namespace tabs {
++class TabInterface;
++}
++
+ // The view class that represents the unpinned tab region for the
+ // tab strip. It hosts all the unpinned tabs and serves as the drag target
+ // for unpinned tabs which aren't grouped.
+@@ -69,9 +73,14 @@ class UnpinnedTabContainerView
+   // DraggedTabsContainer:
+   DraggedTabsContainer& GetTabDragTarget(
+       const gfx::Point& point_in_screen) override;
++  void OnTabDragPresentationEnded() override;
+ 
+   std::optional<BrowserRootView::DropIndex> GetLinkDropIndex(
+       const gfx::Point& point_in_local_coords);
++  void UpdatePersistentTabDragPreview(const gfx::Point& point_in_screen);
++  void ClearPersistentTabDragPreview();
++  tabs::TabInterface* GetTabBeforePersistentDrop(
++      const gfx::Point& point_in_screen);
+ 
+   // Returns the unconstrained target preferred size that this container will
+   // occupy once current animations complete.
+@@ -107,6 +116,8 @@ class UnpinnedTabContainerView
+ 
+   const raw_ref<TabCollectionAnimatingLayoutManager> layout_manager_;
+ 
++  std::optional<size_t> external_drop_index_;
++
+   base::CallbackListSubscription node_destroyed_subscription_;
+   base::CallbackListSubscription collapsed_state_changed_subscription_;
+ };
+diff --git a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+index b5587ae..52b75cb 100644
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -10,6 +10,7 @@
+ #include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
++#include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+@@ -81,13 +82,21 @@ UnpinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
+ 
+   int width = 0;
+   int height = 0;
+-  int dragged_view_bottom = 0;
++  const auto& container = UnpinnedTabContainerView();
++  const bool leaving_section =
++      container.IsHandlingDrag() &&
++      container.GetDragHandler().GetPersistentTabDropTarget() !=
++          PersistentTabDropTarget::kTab;
++  const auto drop_index = container.external_drop_index_;
++  const int preview_height =
++      GetLayoutConstant(LayoutConstant::kVerticalTabHeight);
+   auto collapse_state = UnpinnedTabContainerView().GetTabStripCollapseState();
+ 
+   const int horizontal_padding =
+       GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+ 
+-  for (auto* child : children) {
++  for (size_t child_index = 0; child_index < children.size(); ++child_index) {
++    auto* child = children[child_index];
+     int x =
+         views::AsViewClass<TabGroupView>(child) &&
+                 collapse_state != tabs::VerticalTabStripCollapseState::kExpanded
+@@ -123,6 +132,9 @@ UnpinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
+       continue;
+     }
+ 
++    if (drop_index == child_index) {
++      height += preview_height + kTabVerticalPadding;
++    }
+     bounds.set_y(drag_data ? drag_data->offset.y() : height);
+ 
+     if (size_bounds.width().is_bounded()) {
+@@ -130,22 +142,26 @@ UnpinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
+                        horizontal_padding);
+     }
+     layouts.child_layouts.emplace_back(child, true, bounds);
+-    height += bounds.height() + kTabVerticalPadding;
++    if (!(drag_data && leaving_section)) {
++      height += bounds.height() + kTabVerticalPadding;
++    }
+     width = std::max(width, bounds.width() + bounds.x());
+   }
+ 
++  if (drop_index && *drop_index >= children.size()) {
++    height += preview_height + kTabVerticalPadding;
++  }
+   if (height > 0) {
+     height -= kTabVerticalPadding;
+   }
+ 
+-  if (UnpinnedTabContainerView().IsHandlingDrag()) {
+-    dragged_view_bottom =
+-        UnpinnedTabContainerView().GetDraggingViewsBounds().bottom();
++  if (container.IsHandlingDrag() && !leaving_section) {
++    int dragged_bottom = container.GetDraggingViewsBounds().bottom();
+     if (size_bounds.height().is_bounded()) {
+-      dragged_view_bottom =
+-          std::min(dragged_view_bottom, size_bounds.height().value());
++      dragged_bottom = std::min(dragged_bottom, size_bounds.height().value());
+     }
++    height = std::max(height, dragged_bottom);
+   }
+-  layouts.host_size = gfx::Size(width, std::max(height, dragged_view_bottom));
++  layouts.host_size = gfx::Size(width, height);
+   return layouts;
+ }
+diff --git a/chrome/browser/ui/views/tabs/dragging/BUILD.gn b/chrome/browser/ui/views/tabs/dragging/BUILD.gn
+index c6f9947..6ecab2c 100644
+--- a/chrome/browser/ui/views/tabs/dragging/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/dragging/BUILD.gn
+@@ -28,6 +28,7 @@ source_set("dragging") {
+   public_deps = [
+     ":tab_drag_target",
+     "//base",
++    "//chrome/browser/ui/helium:arcium_pin_drag",
+     "//chrome/browser/ui/views",
+     "//chrome/browser/ui/views/tabs:base",
+     "//components/saved_tab_groups/public",
+@@ -63,6 +64,7 @@ source_set("impl") {
+     ":dragging",
+     "//base",
+     "//chrome/browser/tab_group_sync:factories",
++    "//chrome/browser/ui:arcium_spaces",
+     "//chrome/browser/ui:browser_commands",
+     "//chrome/browser/ui:browser_element_identifiers",
+     "//chrome/browser/ui:browser_init_state",
+diff --git a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+index f2bf18a..44a549b 100644
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+@@ -4,6 +4,12 @@
+ 
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+ 
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
++
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+@@ -61,6 +67,7 @@
+ #include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "components/tabs/public/tab_strip_collection.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+@@ -194,6 +201,71 @@ void CloseOrRestoreDeferredEmptyBrowsers(
+   }
+ }
+ 
++std::optional<helium::SidebarNativeTabContext> GetNativeTabContext(
++    BrowserWindowInterface* browser) {
++  if (!browser || !browser->GetSessionID().is_valid()) {
++    return std::nullopt;
++  }
++  helium::HeliumSpaceService* service =
++      helium::HeliumSpaceServiceFactory::GetForProfile(browser->GetProfile());
++  if (!service) {
++    return std::nullopt;
++  }
++  helium::SidebarNativeTabContext context{
++      .browser_session_id = browser->GetSessionID().id(),
++      .space_id = std::string(service->GetSpaceIdForBrowser(browser))};
++  return context.valid() ? std::make_optional(std::move(context))
++                         : std::nullopt;
++}
++
++bool IsEligibleOrdinaryTab(const tabs::TabInterface* tab) {
++  if (!tab || tab->IsPinned() || tab->IsSplit() || tab->GetGroup() ||
++      helium::IsPersistentItemTab(tab) || !tab->GetContents() ||
++      !tab->GetContents()->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
++    return false;
++  }
++  const BrowserWindowInterface* window = tab->GetBrowserWindowInterface();
++  const Profile* profile = tab->GetProfile();
++  const TabStripModel* model = window ? window->GetTabStripModel() : nullptr;
++  const auto* strip =
++      model && model->Root()
++          ? static_cast<const tabs::TabStripCollection*>(model->Root())
++          : nullptr;
++  return window && profile && model && strip && !strip->IsPinTab(tab) &&
++         window->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++         !profile->IsOffTheRecord() && !profile->IsGuestSession();
++}
++
++void ExecuteNativeTabPinCommand(
++    base::WeakPtr<content::WebContents> contents,
++    helium::SidebarNativeTabPinCommand command) {
++  if (!contents || !command.source_context.valid() ||
++      command.placement.section != helium::SidebarSection::kPins) {
++    return;
++  }
++  BrowserWindowInterface* window = BrowserWindowInterface::FromSessionID(
++      SessionID::FromSerializedValue(
++          command.source_context.browser_session_id));
++  tabs::TabInterface* tab =
++      tabs::TabInterface::MaybeGetFromContents(contents.get());
++  if (!window || !tab || tab->GetBrowserWindowInterface() != window ||
++      !IsEligibleOrdinaryTab(tab) ||
++      window->GetTabStripModel()->GetIndexOfTab(tab) ==
++          TabStripModel::kNoTab) {
++    return;
++  }
++  helium::HeliumSpaceService* service =
++      helium::HeliumSpaceServiceFactory::GetForProfile(window->GetProfile());
++  if (!service || service->GetSpaceIdForBrowser(window) !=
++                      command.source_context.space_id) {
++    return;
++  }
++
++  service->ConvertTabToPinInSpace(
++      window, command.source_context.space_id, tab,
++      command.placement.parent_id, command.placement.before_id);
++}
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ 
+ // Returns the aura::Window which stores the window properties for tab-dragging.
+@@ -526,12 +598,21 @@ TabDragController::Liveness TabDragController::Init(
+     }
+   }
+ #endif  // BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_MAC)
+   for (views::View* dragging_view : dragging_views) {
+-    if (!source_context->IsTabDetachable(dragging_view)) {
++    if (source_context->IsTabDetachable(dragging_view)) {
++      continue;
++    }
++    // Keep platform restrictions when a Space pin is also present in the drag.
++    auto* contents = source_context->GetContentsForTab(dragging_view);
++    auto* tab = contents ? tabs::TabInterface::MaybeGetFromContents(contents)
++                         : nullptr;
++    if (!tab || !helium::IsPersistentItemTab(tab)) {
+       ref->detach_behavior_ = DetachBehavior::kNotDetachable;
++    } else if (ref->detach_behavior_ == DetachBehavior::kDetachable) {
++      ref->detach_behavior_ = DetachBehavior::kAttachedContextOnly;
+     }
+   }
+-#endif  // BUILDFLAG(IS_MAC)
+ 
+   ref->source_context_emptiness_tracker_ =
+       std::make_unique<SourceTabStripEmptinessTracker>(
+@@ -564,6 +645,8 @@ TabDragController::Liveness TabDragController::Init(
+     }
+   }
+ 
++  ref->InitializeNativeTabPinDragSession();
++
+   ref->drag_data_.source_view_index_ =
+       std::ranges::find(dragging_views, source_view) - dragging_views.begin();
+ 
+@@ -716,6 +799,90 @@ TabDragContext* TabDragController::GetSourceContext() {
+                                : nullptr;
+ }
+ 
++bool TabDragController::HasEligibleNativeTabPinDragSession() const {
++  return native_tab_pin_drag_session_ &&
++         native_tab_pin_drag_session_->accepts_intent();
++}
++
++bool TabDragController::HasNativeTabPinDropIntent() const {
++  return native_tab_pin_drag_session_ &&
++         native_tab_pin_drag_session_->has_intent();
++}
++
++bool TabDragController::IsDraggingPersistentPinTabs() const {
++  return std::ranges::any_of(drag_data_.tab_drag_data_, [](const auto& data) {
++    if (!data.contents) {
++      return false;
++    }
++    const tabs::TabInterface* tab =
++        tabs::TabInterface::MaybeGetFromContents(data.contents);
++    return tab && helium::IsPersistentItemTab(tab) && !tab->IsPinned();
++  });
++}
++
++void TabDragController::UpdateNativeTabPinDropIntent(
++    helium::SidebarNativeTabPinIntent intent) {
++  if (native_tab_pin_drag_session_) {
++    native_tab_pin_drag_session_->UpdatePinIntent(std::move(intent));
++  }
++}
++
++void TabDragController::ClearNativeTabPinDropIntent() {
++  if (native_tab_pin_drag_session_) {
++    native_tab_pin_drag_session_->ClearIntent();
++  }
++}
++
++void TabDragController::InitializeNativeTabPinDragSession() {
++  if (!helium::IsHeliumFavoritesAndPinsEnabled()) {
++    return;
++  }
++  BrowserView* source_browser_view = GetBrowserViewForContext(source_context_);
++  std::optional<helium::SidebarNativeTabContext> context =
++      GetNativeTabContext(source_browser_view ? source_browser_view->browser()
++                                              : nullptr);
++  if (!context) {
++    return;
++  }
++
++  bool eligible = drag_data_.tab_drag_data_.size() == 1u;
++  if (eligible) {
++    const TabDragData& data = drag_data_.tab_drag_data_.front();
++    tabs::TabInterface* tab =
++        data.contents
++            ? tabs::TabInterface::MaybeGetFromContents(data.contents)
++            : nullptr;
++    eligible = drag_data_.dragging_groups.empty() && IsEligibleOrdinaryTab(tab);
++  }
++  native_tab_pin_drag_session_ =
++      std::make_unique<helium::SidebarNativeTabDragSession>(
++          std::move(*context), eligible);
++}
++
++void TabDragController::InvalidateNativeTabPinDragSession() {
++  if (native_tab_pin_drag_session_) {
++    native_tab_pin_drag_session_->Invalidate();
++  }
++}
++
++std::optional<helium::SidebarNativeTabContext>
++TabDragController::GetNativeTabPinContext(
++    const TabDragContext* context) const {
++  BrowserView* browser_view = GetBrowserViewForContext(context);
++  return GetNativeTabContext(browser_view ? browser_view->browser() : nullptr);
++}
++
++bool TabDragController::IsNativeTabPinSourceStillEligible() const {
++  if (drag_data_.tab_drag_data_.size() != 1u) {
++    return false;
++  }
++  const TabDragData& data = drag_data_.tab_drag_data_.front();
++  tabs::TabInterface* tab =
++      data.contents ? tabs::TabInterface::MaybeGetFromContents(data.contents)
++                    : nullptr;
++  return drag_data_.dragging_groups.empty() && IsEligibleOrdinaryTab(tab);
++}
++
+ void TabDragController::SetGroupHeaderWasCollapsedFromDrag(
+     bool was_collapsed_from_drag) {
+   if (drag_data_.group_header_drag_data_.has_value()) {
+@@ -793,6 +960,15 @@ TabDragController::Liveness TabDragController::Drag(
+ 
+   bring_to_front_timer_.Stop();
+ 
++  const auto update_sidebar_intent = [&] {
++    BrowserView* sidebar_browser_view = GetBrowserViewForContext(
++        attached_context_ ? attached_context_.get() : source_context_.get());
++    if (sidebar_browser_view && sidebar_browser_view->tab_strip_view()) {
++      sidebar_browser_view->tab_strip_view()->UpdateTabDragPoint(
++          *this, point_in_screen);
++    }
++  };
++
+   if (current_state_ == DragState::kNotStarted) {
+     if (!CanStartDrag(point_in_screen)) {
+       return Liveness::kAlive;  // User hasn't dragged far enough yet.
+@@ -814,6 +990,7 @@ TabDragController::Liveness TabDragController::Drag(
+     }
+ 
+     StartDrag();
++    update_sidebar_intent();
+ 
+     TabStripModel* const model = source_context_->GetTabStripModel();
+     const bool is_dragging_all_tabs =
+@@ -825,7 +1002,9 @@ TabDragController::Liveness TabDragController::Drag(
+         model->GetFocusedGroup().has_value() &&
+         drag_data_.group_header_id() == model->GetFocusedGroup();
+ 
+-    if (is_dragging_all_tabs || is_dragging_focused_group_header) {
++    if (helium::ShouldStartWholeWindowDragImmediately(
++            is_dragging_all_tabs || is_dragging_focused_group_header,
++            native_tab_pin_drag_session_.get())) {
+       if (ShouldDragWindowUsingSystemDnD()) {
+         return StartSystemDnDSessionIfNecessary(attached_context_,
+                                                 point_in_screen);
+@@ -848,6 +1027,8 @@ TabDragController::Liveness TabDragController::Drag(
+ 
+     current_state_ = DragState::kDraggingTabs;
+     StartDraggingTabsSession(true, point_in_screen);
++  } else {
++    update_sidebar_intent();
+   }
+ 
+   return ContinueDragging(point_in_screen);
+@@ -987,6 +1168,7 @@ void TabDragController::OnWidgetDestroyed(views::Widget* widget) {
+ void TabDragController::OnSourceTabStripEmpty() {
+   // NULL out source_context_ so that we don't attempt to add back to it (in
+   // the case of a revert).
++  InvalidateNativeTabPinDragSession();
+   source_context_ = nullptr;
+ }
+ 
+@@ -1081,7 +1263,7 @@ TabDragController::Liveness TabDragController::ContinueDragging(
+   CHECK(attached_context_, base::NotFatalUntil::M162);
+ 
+   TabDragContext* target_context = source_context_;
+-  if (detach_behavior_ == DetachBehavior::kDetachable) {
++  if (detach_behavior_ != DetachBehavior::kNotDetachable) {
+     auto [alive, context, drop_target] = GetDragTargetForPoint(point_in_screen);
+     if (alive == Liveness::kDeleted) {
+       return Liveness::kDeleted;
+@@ -1096,6 +1278,11 @@ TabDragController::Liveness TabDragController::ContinueDragging(
+       }
+       target_context = delegate_context;
+     }
++    if (detach_behavior_ == DetachBehavior::kAttachedContextOnly &&
++        target_context != attached_context_) {
++      UpdateDragTarget(nullptr, point_in_screen);
++      target_context = attached_context_;
++    }
+   }
+ 
+   if (target_context != attached_context_) {
+@@ -1437,6 +1624,10 @@ TabDragController::GetDragTargetForPoint(gfx::Point point_in_screen) {
+     TabDragContext* destination_tab_strip =
+         browser_view->tab_strip_view()->GetDragContext();
+     if (destination_tab_strip) {
++      if (detach_behavior_ == DetachBehavior::kAttachedContextOnly &&
++          destination_tab_strip != attached_context_) {
++        return std::tuple(Liveness::kAlive, attached_context_.get(), nullptr);
++      }
+       if (DoesTabStripContain(destination_tab_strip, point_in_screen)) {
+         return std::tuple(Liveness::kAlive, destination_tab_strip, nullptr);
+       } else if (TabDragTarget* candidate =
+@@ -1676,6 +1867,8 @@ TabDragController::Detach(ReleaseCapture release_capture) {
+   TRACE_EVENT1("views", "TabDragController::Detach", "release_capture",
+                release_capture);
+ 
++  InvalidateNativeTabPinDragSession();
++
+   attached_context_tabs_closed_tracker_.reset();
+ 
+   // Detaching may trigger the Widget bounds to change. Such bounds changes
+@@ -2127,6 +2320,40 @@ void TabDragController::EndDragImpl(EndDragType type) {
+ 
+   base::WeakPtr<TabDragController> ref(weak_factory_.GetWeakPtr());
+   DragState previous_state = current_state_;
++  base::OnceClosure native_tab_pin_commit_callback;
++  if (native_tab_pin_drag_session_) {
++    const bool successful_drop = type == EndDragType::kNormal &&
++                                 previous_state != DragState::kNotStarted;
++    // A release can follow a coalesced final mouse movement. Reclassify the
++    // actual release point before accepting the deferred Pin intent so a
++    // pointer that left Pins cannot commit the last delivered hover target.
++    if (successful_drop && attached_context_) {
++      BrowserView* final_browser_view =
++          GetBrowserViewForContext(attached_context_);
++      if (final_browser_view && final_browser_view->tab_strip_view()) {
++        final_browser_view->tab_strip_view()->UpdateTabDragPoint(
++            *this, GetCursorScreenPoint());
++      } else {
++        ClearNativeTabPinDropIntent();
++      }
++    }
++    const std::optional<helium::SidebarNativeTabContext> final_context =
++        GetNativeTabPinContext(attached_context_);
++    const bool source_still_eligible =
++        successful_drop && IsNativeTabPinSourceStillEligible();
++    std::optional<helium::SidebarNativeTabPinCommand> command =
++        native_tab_pin_drag_session_->Complete(
++            successful_drop,
++            final_context.value_or(helium::SidebarNativeTabContext()),
++            source_still_eligible);
++    if (command && drag_data_.tab_drag_data_.size() == 1u &&
++        drag_data_.tab_drag_data_.front().contents) {
++      native_tab_pin_commit_callback = base::BindOnce(
++          &ExecuteNativeTabPinCommand,
++          drag_data_.tab_drag_data_.front().contents->GetWeakPtr(),
++          std::move(*command));
++    }
++  }
+   current_state_ = DragState::kStopped;
+   attached_context_tabs_closed_tracker_.reset();
+ 
+@@ -2205,6 +2432,12 @@ void TabDragController::EndDragImpl(EndDragType type) {
+ 
+   TabDragContext* owning_context =
+       attached_context_ ? attached_context_.get() : source_context_.get();
++  if (native_tab_pin_commit_callback) {
++    // Run only after Chromium has cleared drag_data_ and returned from the
++    // controller teardown that still owns model and view references.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, std::move(native_tab_pin_commit_callback));
++  }
+   owning_context->DestroyDragController();
+ 
+   CloseOrRestoreDeferredEmptyBrowsers(std::move(deferred_browsers));
+diff --git a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
+index a962420..7d3ed5f 100644
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
+@@ -7,6 +7,8 @@
+ 
+ #include <stddef.h>
+ 
++#include "chrome/browser/ui/helium/helium_sidebar_native_tab_drag_session.h"
++
+ #include <memory>
+ #include <tuple>
+ #include <variant>
+@@ -209,6 +211,16 @@ class TabDragController : public views::WidgetObserver,
+   // Complete the current drag session.
+   void EndDrag(EndDragReason reason);
+ 
++  // Product-level sidebar intent owned by this exact native drag controller.
++  // The ordinary TabView remains in Chromium's tab container until the drag
++  // has ended and a validated command is posted for later execution.
++  bool HasEligibleNativeTabPinDragSession() const;
++  bool HasNativeTabPinDropIntent() const;
++  bool IsDraggingPersistentPinTabs() const;
++  void UpdateNativeTabPinDropIntent(
++      helium::SidebarNativeTabPinIntent intent);
++  void ClearNativeTabPinDropIntent();
++
+   // Set a callback to be called when the nested drag loop / system DnD session
+   // finishes.
+   //
+@@ -294,7 +306,11 @@ class TabDragController : public views::WidgetObserver,
+ 
+   // Specifies what should happen when a drag motion exits the tab strip region
+   // in an attempt to detach a tab.
+-  enum class DetachBehavior { kDetachable, kNotDetachable };
++  enum class DetachBehavior {
++    kDetachable,
++    kAttachedContextOnly,
++    kNotDetachable
++  };
+ 
+   // These values are persisted to logs. Entries should not be renumbered and
+   // numeric values should never be reused.
+@@ -458,6 +474,12 @@ class TabDragController : public views::WidgetObserver,
+   // not TAB_DESTROYED then one of CompleteDrag() or RevertDrag() is invoked.
+   void EndDragImpl(EndDragType how_end);
+ 
++  void InitializeNativeTabPinDragSession();
++  void InvalidateNativeTabPinDragSession();
++  std::optional<helium::SidebarNativeTabContext>
++  GetNativeTabPinContext(const TabDragContext* context) const;
++  bool IsNativeTabPinSourceStillEligible() const;
++
+   // Reverts a cancelled drag operation.
+   void RevertDrag();
+ 
+@@ -692,6 +714,9 @@ class TabDragController : public views::WidgetObserver,
+   // DnD session.
+   base::OnceClosure drag_started_callback_;
+ 
++  std::unique_ptr<helium::SidebarNativeTabDragSession>
++      native_tab_pin_drag_session_;
++
+   // The tab thumbnail used as the drag icon for system-DnD-based tab dragging.
+   gfx::ImageSkia drag_image_;
+ 

@@ -58,4 +58,8 @@ python -m scripts.replay_chromium_158 --helium <helium-core> --arcium <arcium-co
 
 This replays patch sections on files touched by the selected Arcium features, including any overlapping Helium Windows sections. Native compilation and the browser test are pending. Once the full Windows tree builds, run the `ArciumArcImportBrowserTest.ImportsNestedFoldersAsTabsWithoutPins` browser test before measuring resources saved by deferred loading.
 
-The next patch is `arcium-pins.patch`. Its old combined unpinned-tab layout file has been split into horizontal and vertical implementations in Chromium 158. The patch also overlaps Helium’s pin handling. The release pin remains 156.0.8078.47.
+The default replay also includes the first 20 source files of the Pins port. They adapt drag decisions, drop previews, and the drag controller to Chromium 158’s vertical tab layout. The original layout file has separate horizontal and vertical implementations in this release. Regular pinned-tab drags use Helium’s native layout. A Space conversion reserves a gap at the intended drop row.
+
+The 18 C++ drag decision tests passed on Linux. A separate host check ran the migrated vertical layout calculation against 11 cases with stand-ins for Views children. This covers row geometry. Rendering and pointer input still need a Windows browser build. The GN test target is `//chrome/browser/ui/helium:arcium_pin_drag_tests`.
+
+Pass `--through arcium-pins.patch` to check the full feature. That check combines the migrated sections with every remaining upstream section. At this checkpoint it reports conflicts in 23 files, including the Space service, tab-strip view and session restoration. The release pin remains 156.0.8078.47.

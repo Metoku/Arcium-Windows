@@ -15,6 +15,41 @@ WINDOWS = "292ebd0ea2f2963ec5bcc9853cc9e60250b659db"
 ARCIUM = "ea530f4818599a12754b77daaea8e593feb0b443"
 
 
+PINS = "arcium-pins.patch"
+PINS_DRAG = "arcium-pins-drag.patch"
+OLD_LAYOUT = "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_layout.cc"
+VERTICAL_LAYOUT = OLD_LAYOUT.replace("_view_layout.cc", "_view_vertical_layout.cc")
+
+
+def feature_patches(arcium, through, work):
+    personal = []
+    ports = ROOT / "patches/chromium-158"
+    for original in read_series(arcium / "patches/series"):
+        if original.parent.name != "personal":
+            continue
+        port = ports / original.name
+        if original.name == PINS and not port.exists():
+            drag = ports / PINS_DRAG
+            if through == PINS_DRAG:
+                return personal + [drag]
+            # Replace only the rebased sections. Preserve every other upstream
+            # Pins section so a full replay still reports outstanding conflicts.
+            touched, _ = discover_patch_paths([original])
+            covered, _ = discover_patch_paths([drag])
+            if OLD_LAYOUT not in touched or VERTICAL_LAYOUT not in covered:
+                raise ValueError("Missing Pins vertical layout migration")
+            remaining = touched - covered - {OLD_LAYOUT}
+            port = work / PINS
+            port.write_text(
+                drag.read_text(encoding="utf-8") +
+                select_patch_sections(original.read_text(encoding="utf-8"), remaining),
+                encoding="utf-8")
+        personal.append(port if port.is_file() else original)
+        if original.name == through:
+            return personal
+    raise ValueError(f"Unknown Arcium feature patch: {through}")
+
+
 def replay(helium, arcium, through, windows=None):
     pins = [(helium, HELIUM), (arcium, ARCIUM)]
     if windows is not None:
@@ -25,26 +60,20 @@ def replay(helium, arcium, through, windows=None):
     if (helium / "chromium_version.txt").read_text().strip() != ENGINE:
         raise ValueError("Helium engine version differs from the candidate")
     upstream = read_series(helium / "patches/series")
-    personal = []
-    for original in read_series(arcium / "patches/series"):
-        if original.parent.name != "personal":
-            continue
-        port = ROOT / "patches/chromium-158" / original.name
-        personal.append(port if port.is_file() else original)
-        if original.name == through:
-            break
-    else:
-        raise ValueError(f"Unknown Arcium feature patch: {through}")
     platform = []
     if windows is not None:
         if git("-C", windows, "rev-parse", "HEAD:helium-chromium") != HELIUM:
             raise ValueError("The Windows checkout references a different Helium core")
         platform = read_series(windows / "patches/series")
-    series = upstream + personal + platform
-    targets, _ = discover_patch_paths(personal)
-    _, created = discover_patch_paths(series)
     with tempfile.TemporaryDirectory(prefix="arcium-158-") as directory:
-        tree = Path(directory)
+        work = Path(directory)
+        personal = feature_patches(arcium, through, work)
+        series = upstream + personal + platform
+        targets, _ = discover_patch_paths(personal)
+        _, created = discover_patch_paths(series)
+        tree = work / "src"
+        tree.mkdir()
+
         def fetch(path):
             download_original(ENGINE, path, tree / path, mirror_first=True)
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -57,7 +86,10 @@ def replay(helium, arcium, through, windows=None):
                                         text=True, encoding="utf-8", capture_output=True)
                 if result.returncode:
                     raise RuntimeError(f"{patch.name}:\n{result.stderr}")
-    print(f"Replayed {len(personal)} Arcium patches through {through} on {ENGINE}")
+    if through == PINS_DRAG:
+        print(f"Replayed {len(personal) - 1} Arcium patches plus the Pins drag sections on {ENGINE}")
+    else:
+        print(f"Replayed {len(personal)} Arcium patches through {through} on {ENGINE}")
     if windows is not None:
         platform_targets, _ = discover_patch_paths(platform)
         print(f"Applied Helium Windows patch sections for "
@@ -70,6 +102,6 @@ if __name__ == "__main__":
     parser.add_argument("--arcium", type=Path, required=True)
     parser.add_argument("--windows", type=Path,
                         help="Also check Helium Windows patches on the selected files")
-    parser.add_argument("--through", default="arcium-arc-import.patch")
+    parser.add_argument("--through", default=PINS_DRAG)
     args = parser.parse_args()
     replay(args.helium.resolve(), args.arcium.resolve(), args.through, args.windows)
