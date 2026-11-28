@@ -7,7 +7,9 @@ RELEASE_INTEGRATIONS_STEP = (
     "            ROOT as arcium_integration_root, integrate, integrate_bundle)\n"
     "        integrate_bundle(source_tree, apply=True)\n"
     "        integrate(source_tree, patch=arcium_integration_root /\n"
-    "                  'patches/windows/mac-window-buttons.patch', apply=True)\n\n"
+    "                  'patches/windows/mac-window-buttons.patch', apply=True)\n"
+    "        from scripts.windows_rust_tidy import integrate_rust_tidy\n"
+    "        integrate_rust_tidy(source_tree, apply=True)\n\n"
 )
 
 

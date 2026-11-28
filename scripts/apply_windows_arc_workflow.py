@@ -639,7 +639,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path,
                         default=ROOT / "work/windows-platform/build/src")
-    parser.add_argument("--feature", choices=("workflow", "arc-import", "passwords", "appearance", "mac-buttons", "onboarding", "services", "profile-keep-alive", "tab-tools", "all"),
+    parser.add_argument("--feature", choices=("workflow", "arc-import", "passwords", "appearance", "mac-buttons", "onboarding", "services", "profile-keep-alive", "tab-tools", "rust-tidy", "all"),
                         default="workflow", help="Optional Windows integration to apply")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Read-only applicability check (default)")
@@ -658,7 +658,10 @@ def main() -> int:
             "profile-keep-alive": PROFILE_KEEP_ALIVE_PATCH,
             "tab-tools": TAB_TOOLS_PATCH,
         }
-        if args.feature == "all":
+        if args.feature == "rust-tidy":
+            from scripts.windows_rust_tidy import integrate_rust_tidy
+            status = integrate_rust_tidy(args.source_dir, apply=args.apply, revert=args.revert)
+        elif args.feature == "all":
             status = integrate_bundle(args.source_dir, apply=args.apply, revert=args.revert)
         else:
             status = integrate(args.source_dir, apply=args.apply, revert=args.revert,
@@ -672,6 +675,7 @@ def main() -> int:
               "services": "SERVICES",
               "profile-keep-alive": "PROFILE_KEEP_ALIVE",
               "tab-tools": "TAB_TOOLS",
+              "rust-tidy": "RUST_TIDY",
               "all": "ALL"}[args.feature]
     print(f"ARCIUM_WINDOWS_{marker}_{status}")
     if args.apply or args.revert:

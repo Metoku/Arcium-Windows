@@ -43,7 +43,9 @@ ONBOARDING_STEP = (
     "    # Keep first-run/profile identity separate from installed Helium.\n"
     "    from scripts.apply_windows_arc_workflow import (\n"
     "        ONBOARDING_PATCH, PASSWORD_PATCH, SERVICES_PATCH, PROFILE_KEEP_ALIVE_PATCH, TAB_TOOLS_PATCH, integrate_bundle)\n"
-    "    integrate_bundle(source_tree, catalogs=(PASSWORD_PATCH, ONBOARDING_PATCH, SERVICES_PATCH, PROFILE_KEEP_ALIVE_PATCH, TAB_TOOLS_PATCH), apply=True)\n\n"
+    "    integrate_bundle(source_tree, catalogs=(PASSWORD_PATCH, ONBOARDING_PATCH, SERVICES_PATCH, PROFILE_KEEP_ALIVE_PATCH, TAB_TOOLS_PATCH), apply=True)\n"
+    "    from scripts.windows_rust_tidy import integrate_rust_tidy\n"
+    "    integrate_rust_tidy(source_tree, apply=True)\n\n"
 )
 
 

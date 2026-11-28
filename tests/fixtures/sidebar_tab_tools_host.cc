@@ -159,8 +159,10 @@ HeliumSpaceService* HeliumSpaceServiceFactory::GetForProfile(Profile* profile) {
 namespace performance_manager {
 struct PerformanceManager {
   inline static bool available = true;
+  inline static int page_lookups = 0;
   static bool IsAvailable() { return available; }
   static base::WeakPtr<Page> GetPrimaryPageNodeForWebContents(content::WebContents* contents) {
+    ++page_lookups;
     return {contents->page};
   }
 };
@@ -247,9 +249,20 @@ int main() {
     assert(!ArciumShouldAutoClean(hours, 10000000, false, false, false));
   }
   assert(!ArciumShouldAutoClean(12, -1, false, false, false));
+#ifndef ARCIUM_TIDY_RUST
   assert(ArciumTidyBuckets({"a.test", "", "b.test", "a.test", "b.test", "c.test"}) ==
          (std::vector<std::vector<int>>{{0, 3}, {2, 4}}));
   assert(ArciumTidyBuckets({"", "single.test"}).empty());
+#else
+  {
+    World w(12);
+    for (auto& tab : w.tabs) tab.last_active = base::Time::Now();
+    performance_manager::PerformanceManager::page_lookups = 0;
+    w.harness.Cleanup();
+    assert(w.model.restored_ids.empty());
+    assert(performance_manager::PerformanceManager::page_lookups == 0);
+  }
+#endif
 
   { World w; w.harness.Cleanup(); assert((w.model.restored_ids == std::vector<int>{1,2,3})); assert(w.model.count() == 1); }
   { World w; w.browser.profile_value.prefs.hours = 0; w.harness.Cleanup(); assert(w.model.restored_ids.empty()); }

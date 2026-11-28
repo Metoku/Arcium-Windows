@@ -22,6 +22,7 @@ The shared core supplies Spaces, profiles, Pins, Favorites, folders, split views
 
 - [Workflow and shortcuts](docs/arc-workflow-windows.md)
 - [Sidebar Tidy, Clear and optional inactive-tab cleanup](docs/sidebar-tab-tools.md): local website grouping and Chromium tab recovery; requires a native rebuild of this candidate.
+- [Rust Tidy benchmark and Chromium 158 port status](docs/rust-tidy-port.md)
 - [Space colors, customization and Windows Mica/Acrylic](docs/arc-appearance-windows.md)
 - [Arc sidebar import](docs/arc-import-windows.md): supported Spaces, Pins, folders and Favorites; optional history. Imported split layouts are flattened and some source identities remain unavailable.
 - [Saved passwords](docs/arc-password-import-windows.md): separate CSV import into the chosen profile. Cookies, existing sign-ins, extensions and passkeys are not transferred by that flow.

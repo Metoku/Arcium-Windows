@@ -1,0 +1,10 @@
+import("//build/rust/rust_static_library.gni")
+
+rust_static_library("tidy") {
+  crate_root = "tidy.rs"
+  sources = [
+    "policy.rs",
+    "tidy.rs",
+  ]
+  cxx_bindings = [ "tidy.rs" ]
+}

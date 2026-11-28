@@ -1,0 +1,82 @@
+diff --git a/chrome/test/base/testing_browser_process.cc b/chrome/test/base/testing_browser_process.cc
+index 2245fd8..bd599a7 100644
+--- a/chrome/test/base/testing_browser_process.cc
++++ b/chrome/test/base/testing_browser_process.cc
+@@ -30,7 +30,9 @@
+ #include "chrome/browser/printing/print_job_manager.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/resource_coordinator/resource_coordinator_parts.h"
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ #include "chrome/browser/safe_browsing/safe_browsing_service.h"
++#endif
+ #include "chrome/browser/serial/serial_policy_allowed_ports.h"
+ #include "chrome/browser/status_icons/status_tray.h"
+ #include "chrome/common/chrome_paths.h"
+@@ -479,10 +481,12 @@ StatusTray* TestingBrowserProcess::status_tray() {
+   return status_tray_.get();
+ }
+ 
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ safe_browsing::SafeBrowsingService*
+ TestingBrowserProcess::safe_browsing_service() {
+   return sb_service_.get();
+ }
++#endif
+ 
+ WebRtcLogUploader* TestingBrowserProcess::webrtc_log_uploader() {
+   return webrtc_log_uploader_.get();
+@@ -797,10 +801,12 @@ TestingBrowserProcess::GetTestPlatformPart() {
+   return platform_part_.get();
+ }
+ 
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+ void TestingBrowserProcess::SetSafeBrowsingService(
+     safe_browsing::SafeBrowsingService* sb_service) {
+   sb_service_ = sb_service;
+ }
++#endif
+ 
+ void TestingBrowserProcess::SetWebRtcLogUploader(
+     std::unique_ptr<WebRtcLogUploader> uploader) {
+diff --git a/chrome/test/base/testing_browser_process.h b/chrome/test/base/testing_browser_process.h
+index 71d9879..34a8157 100644
+--- a/chrome/test/base/testing_browser_process.h
++++ b/chrome/test/base/testing_browser_process.h
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/browser_process_platform_part.h"
+ #include "chrome/common/buildflags.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/signin/core/browser/active_primary_accounts_metrics_recorder.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "media/media_buildflags.h"
+@@ -152,7 +153,9 @@ class TestingBrowserProcess
+       std::unique_ptr<BackgroundModeManager> manager) override;
+ #endif
+   StatusTray* status_tray() override;
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   safe_browsing::SafeBrowsingService* safe_browsing_service() override;
++#endif
+   subresource_filter::RulesetService* subresource_filter_ruleset_service()
+       override;
+   BrowserProcessPlatformPart* platform_part() override;
+@@ -225,7 +228,9 @@ class TestingBrowserProcess
+ 
+   void SetMetricsService(metrics::MetricsService* metrics_service);
+   void SetProfileManager(std::unique_ptr<ProfileManager> profile_manager);
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   void SetSafeBrowsingService(safe_browsing::SafeBrowsingService* sb_service);
++#endif
+   void SetVariationsService(variations::VariationsService* variations_service);
+   void SetWebRtcLogUploader(std::unique_ptr<WebRtcLogUploader> uploader);
+   void SetRulesetService(
+@@ -343,7 +348,9 @@ class TestingBrowserProcess
+       device_parental_controls_;
+ #endif
+ 
++#if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   scoped_refptr<safe_browsing::SafeBrowsingService> sb_service_;
++#endif
+   std::unique_ptr<subresource_filter::RulesetService>
+       subresource_filter_ruleset_service_;
+   std::unique_ptr<WebRtcLogUploader> webrtc_log_uploader_;

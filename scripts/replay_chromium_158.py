@@ -1,0 +1,60 @@
+"""Replay Arcium's leading 158 port patches over the matching Helium sources."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import subprocess
+import tempfile
+
+from scripts.check_patch_overlaps import discover_patch_paths, download_original, select_patch_sections
+from scripts.check_windows_arc_import_patch import normalize_headers
+from scripts.windows_port import ROOT, git, read_series
+
+ENGINE = "158.0.8127.88"
+HELIUM = "899843543084fa1511da1cfaae0e1b944daebaca"
+ARCIUM = "ea530f4818599a12754b77daaea8e593feb0b443"
+
+
+def replay(helium, arcium, through):
+    for path, revision in ((helium, HELIUM), (arcium, ARCIUM)):
+        if git("-C", path, "rev-parse", "HEAD") != revision or git("-C", path, "status", "--porcelain", "--untracked-files=no"):
+            raise ValueError(f"Expected a clean checkout of {revision} at {path}")
+    if (helium / "chromium_version.txt").read_text().strip() != ENGINE:
+        raise ValueError("Helium engine version differs from the candidate")
+    upstream = read_series(helium / "patches/series")
+    personal = []
+    for original in read_series(arcium / "patches/series"):
+        if original.parent.name != "personal":
+            continue
+        port = ROOT / "patches/chromium-158" / original.name
+        personal.append(port if port.is_file() else original)
+        if original.name == through:
+            break
+    else:
+        raise ValueError(f"Unknown Arcium feature patch: {through}")
+    series = upstream + personal
+    targets, _ = discover_patch_paths(personal)
+    _, created = discover_patch_paths(series)
+    with tempfile.TemporaryDirectory(prefix="arcium-158-") as directory:
+        tree = Path(directory)
+        def fetch(path):
+            download_original(ENGINE, path, tree / path, mirror_first=True)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(fetch, sorted(targets - created)))
+        for patch in series:
+            selected = select_patch_sections(patch.read_text(encoding="utf-8"), targets)
+            if selected:
+                result = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"],
+                                        cwd=tree, input=normalize_headers(selected),
+                                        text=True, encoding="utf-8", capture_output=True)
+                if result.returncode:
+                    raise RuntimeError(f"{patch.name}:\n{result.stderr}")
+    print(f"Replayed {len(personal)} Arcium patches through {through} on {ENGINE}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--helium", type=Path, required=True)
+    parser.add_argument("--arcium", type=Path, required=True)
+    parser.add_argument("--through", default="arcium-peek.patch")
+    args = parser.parse_args()
+    replay(args.helium.resolve(), args.arcium.resolve(), args.through)

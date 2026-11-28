@@ -90,14 +90,16 @@ class GNAdapterTests(unittest.TestCase):
                        side_effect=lambda path, **kw: check_entry('bundle', path, **kw)), \
                  patch('scripts.apply_windows_arc_workflow.integrate',
                        side_effect=lambda path, **kw: check_entry('mac-buttons', path, **kw)), \
+                 patch('scripts.windows_rust_tidy.integrate_rust_tidy',
+                       side_effect=lambda path, **kw: check_entry('rust-tidy', path, **kw)), \
                  patch.dict(os.environ, {'ARCIUM_WINDOWS_SDK':'10.0.28000.0'}):
                 namespace['main']()
-            self.assertEqual(events, ['bundle', 'mac-buttons', 'gn'])
+            self.assertEqual(events, ['bundle', 'mac-buttons', 'rust-tidy', 'gn'])
             self.assertEqual((root / 'ARCIUM_GN_GENERATED.marker').read_text(),
                              'PINNED_WINDOWS_GN_GENERATED\n')
 
     def test_release_preparation_rejects_a_failed_catalog_before_branding_or_gn(self):
-        for failed_catalog in ('bundle', 'mac-buttons'):
+        for failed_catalog in ('bundle', 'mac-buttons', 'rust-tidy'):
             with self.subTest(failed_catalog=failed_catalog), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 namespace = {'_ROOT_DIR':root}
@@ -111,7 +113,9 @@ class GNAdapterTests(unittest.TestCase):
                      patch('scripts.apply_windows_arc_workflow.integrate_bundle',
                            side_effect=failure if failed_catalog == 'bundle' else None), \
                      patch('scripts.apply_windows_arc_workflow.integrate',
-                           side_effect=failure if failed_catalog == 'mac-buttons' else None):
+                           side_effect=failure if failed_catalog == 'mac-buttons' else None), \
+                     patch('scripts.windows_rust_tidy.integrate_rust_tidy',
+                           side_effect=failure if failed_catalog == 'rust-tidy' else None):
                     with self.assertRaisesRegex(RuntimeError, 'catalog conflict'):
                         namespace['main']()
                 gn.assert_not_called()

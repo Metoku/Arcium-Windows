@@ -1,0 +1,8 @@
+[package]
+name = "arcium-tidy-policy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rune = { version = "=0.14.1", default-features = false, features = ["std"] }

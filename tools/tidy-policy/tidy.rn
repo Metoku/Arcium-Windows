@@ -1,0 +1,4 @@
+// Group repeated sites while leaving single tabs alone.
+pub fn minimum_tabs_per_site() {
+    2
+}

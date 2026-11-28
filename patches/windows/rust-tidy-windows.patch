@@ -1,0 +1,144 @@
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 267d258..229c1a8 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -3707,6 +3707,7 @@ static_library("ui") {
+     deps += [
+       ":arcium_settings_prefs",
+       ":glass_surface_configuration",
++      "//chrome/browser/ui/helium/tidy",
+     ]
+     sources += [
+       "views/frame/base_tab_strip_region_view.cc",
+diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+index 7aaa4cb..5901158 100644
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -95,8 +95,8 @@
+ #include "ui/views/view_utils.h"
+ 
+ #include <cstdint>
+-#include <map>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
+@@ -106,6 +106,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/helium/tidy/tidy.rs.h"
+ #include "chrome/browser/ui/helium/helium_space_service.h"
+ #include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/ui/helium/arcium_settings_prefs.h"
+@@ -146,22 +147,6 @@ bool ArciumShouldAutoClean(int hours,
+          !protected_tab && !has_user_edits && !has_activity;
+ }
+ 
+-std::vector<std::vector<int>> ArciumTidyBuckets(
+-    const std::vector<std::string>& sites) {
+-  std::map<std::string, std::vector<int>> by_site;
+-  for (size_t i = 0; i < sites.size(); ++i) {
+-    if (!sites[i].empty()) {
+-      by_site[sites[i]].push_back(static_cast<int>(i));
+-    }
+-  }
+-  std::vector<std::vector<int>> result;
+-  for (auto& [site, indices] : by_site) {
+-    if (indices.size() >= 2) {
+-      result.push_back(std::move(indices));
+-    }
+-  }
+-  return result;
+-}
+ // ARCIUM_TAB_TOOLS_POLICY_END
+ 
+ class ArciumSidebarTabToolsView : public views::FlexLayoutView,
+@@ -279,12 +264,25 @@ class ArciumSidebarTabToolsView : public views::FlexLayoutView,
+     const std::string space_id = SpaceId(browser);
+     auto self = weak_factory_.GetWeakPtr();
+     std::vector<WeakTab> tabs;
+-    std::vector<std::string> sites;
++    std::string keys;
++    std::vector<size_t> site_ends;
++    site_ends.reserve(browser->tab_strip_model()->count());
++    tabs.reserve(browser->tab_strip_model()->count());
+     for (auto* tab : *browser->tab_strip_model()) {
+       tabs.push_back(tab->GetWeakPtr());
+-      sites.push_back(TidySite(tab, browser));
++      keys.append(TidySite(tab, browser));
++      site_ends.push_back(keys.size());
++    }
++    if (tabs.size() < arcium::tidy::minimum_group_size()) {
++      return;
+     }
+-    for (const auto& bucket : ArciumTidyBuckets(sites)) {
++    const auto plan = arcium::tidy::plan_groups(
++        {reinterpret_cast<const uint8_t*>(keys.data()), keys.size()},
++        {site_ends.data(), site_ends.size()});
++    size_t next_group = 0;
++    for (size_t end : plan.ends) {
++      const size_t begin = next_group;
++      next_group = end;
+       browser = GetBrowser();
+       if (!browser || SpaceId(browser) != space_id) {
+         return;
+@@ -294,8 +292,11 @@ class ArciumSidebarTabToolsView : public views::FlexLayoutView,
+         return;
+       }
+       std::vector<int> indices;
+-      const std::string& site = sites[bucket.front()];
+-      for (int index : bucket) {
++      const size_t first = plan.indices[begin];
++      const size_t start = first == 0 ? 0 : site_ends[first - 1];
++      const auto site = std::string_view(keys).substr(start, site_ends[first] - start);
++      for (size_t i = begin; i < end; ++i) {
++        const size_t index = plan.indices[i];
+         if (tabs[index] && TidySite(tabs[index].get(), browser) == site) {
+           const int current = model->GetIndexOfTab(tabs[index].get());
+           if (current != TabStripModel::kNoTab) {
+@@ -304,7 +305,7 @@ class ArciumSidebarTabToolsView : public views::FlexLayoutView,
+         }
+       }
+       std::sort(indices.begin(), indices.end());
+-      if (indices.size() < 2) {
++      if (indices.size() < arcium::tidy::minimum_group_size()) {
+         continue;
+       }
+       const auto group = model->AddToNewGroup(indices);
+@@ -362,6 +363,14 @@ class ArciumSidebarTabToolsView : public views::FlexLayoutView,
+         !performance_manager::PerformanceManager::IsAvailable()) {
+       return false;
+     }
++    const auto last_active = tab->GetLastActiveTime();
++    if (last_active.is_null()) {
++      return false;
++    }
++    const auto inactive = base::Time::Now() - last_active;
++    if (inactive < base::Hours(hours)) {
++      return false;
++    }
+     content::WebContents* contents = tab->GetContents();
+     if (!contents || !tab->GetURL().SchemeIsHTTPOrHTTPS()) {
+       return false;
+@@ -377,10 +386,6 @@ class ArciumSidebarTabToolsView : public views::FlexLayoutView,
+     if (!live) {
+       return false;
+     }
+-    const base::Time last_active = tab->GetLastActiveTime();
+-    if (last_active.is_null()) {
+-      return false;
+-    }
+     const bool protected_tab =
+         IsDurable(tab, browser) || tab->IsActivated() || tab->IsVisible() ||
+         tab->IsSelected() || tab->IsSplit() || page->IsVisible() ||
+@@ -402,7 +407,7 @@ class ArciumSidebarTabToolsView : public views::FlexLayoutView,
+         live->IsWithheldFromView() ||
+         page->GetTimeSinceLastNavigation() < base::Hours(hours);
+     return ArciumShouldAutoClean(hours,
+-                                 (base::Time::Now() - last_active).InSeconds(),
++                                 inactive.InSeconds(),
+                                  protected_tab, has_user_edits, has_activity);
+   }
+ 

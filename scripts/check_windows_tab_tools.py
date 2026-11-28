@@ -104,6 +104,8 @@ def compile_contract(text: str) -> dict:
     with tempfile.TemporaryDirectory(prefix="arcium tab cleanup ") as temporary:
         root = Path(temporary)
         cpp, binary = root / "contract.cc", root / "contract.exe"
+        if "arcium::tidy::plan_groups(" in text:
+            host = "#define ARCIUM_TIDY_RUST 1\n" + host
         cpp.write_text(host, encoding="utf-8")
         result = subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror",
                                  str(cpp), "-o", str(binary)],

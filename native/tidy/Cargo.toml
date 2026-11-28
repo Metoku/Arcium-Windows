@@ -1,0 +1,15 @@
+[package]
+name = "arcium-tidy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "tidy.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+cxx = "=1.0.202"
+
+[build-dependencies]
+cxx-build = "=1.0.202"
