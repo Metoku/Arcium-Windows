@@ -1,0 +1,1747 @@
+diff --git a/chrome/browser/profiles/BUILD.gn b/chrome/browser/profiles/BUILD.gn
+index b755d92..394984d 100644
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -1116,6 +1116,7 @@ source_set("profiles_extra_parts_impl") {
+     deps += [
+       "//chrome/browser/password_manager/factories:startup_import_factory",
+       "//chrome/browser/password_manager/remote_actor",
++      "//chrome/browser/ui:arcium_spaces",
+       "//components/commerce/core:coupon_db_content_proto",
+     ]
+   }
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 030da94..3a7098f 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -490,6 +490,7 @@
+ #endif
+ 
+ #if !BUILDFLAG(IS_ANDROID)
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/context_hub/record_replay/skill_recording_service_factory.h"
+ #include "chrome/browser/multistep_filter/core/multistep_filter_log_router_factory.h"
+ #include "chrome/browser/multistep_filter/core/multistep_filter_service_factory.h"
+@@ -1291,6 +1292,7 @@ void ChromeBrowserMainExtraPartsProfiles::
+   PersonalContextServiceFactory::GetInstance();
+ #if !BUILDFLAG(IS_ANDROID)
+   PinnedTabServiceFactory::GetInstance();
++  helium::HeliumSpaceServiceFactory::GetInstance();
+   PinnedToolbarActionsModelFactory::GetInstance();
+ #endif
+   PlatformNotificationServiceFactory::GetInstance();
+diff --git a/chrome/browser/sessions/BUILD.gn b/chrome/browser/sessions/BUILD.gn
+index f69c5d5..431fa3a 100644
+--- a/chrome/browser/sessions/BUILD.gn
++++ b/chrome/browser/sessions/BUILD.gn
+@@ -112,6 +112,7 @@ source_set("impl") {
+     sources += [ "restore_on_startup_policy_handler.cc" ]
+     deps += [
+       "//chrome/browser/prefs:util",
++      "//chrome/browser/ui:arcium_spaces",
+       "//chrome/browser/ui:browser_window_header",
+     ]
+   }
+diff --git a/chrome/browser/sessions/session_restore.cc b/chrome/browser/sessions/session_restore.cc
+index 4755cf6..5746c75 100644
+--- a/chrome/browser/sessions/session_restore.cc
++++ b/chrome/browser/sessions/session_restore.cc
+@@ -69,6 +69,8 @@
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/startup/startup_browser_creator.h"
+@@ -913,6 +915,12 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+ #endif
+       }
+ 
++      if (helium::HeliumSpaceService* space_service =
++              helium::HeliumSpaceServiceFactory::GetForProfile(profile_)) {
++        space_service->RestoreSpaceForBrowserFromSession(browser,
++                                                         window->extra_data);
++      }
++
+       // 2. Track TYPE_NORMAL browsers.
+       if (is_normal_window) {
+         has_normal_browser = true;
+@@ -1416,6 +1424,10 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+     base::TimeTicks now = base::TimeTicks::Now();
+     BrowserWindowInterface* browser_window =
+         CreateBrowserWindow(std::move(params));
++    if (auto* service =
++            helium::HeliumSpaceServiceFactory::GetForProfile(profile_)) {
++      service->RestoreSpaceForBrowserFromSession(browser_window, extra_data);
++    }
+     if (auto* manager =
+             InitialWebUIWindowMetricsManager::From(browser_window)) {
+       manager->SetWindowCreationInfo(
+diff --git a/chrome/browser/sessions/session_service_base.cc b/chrome/browser/sessions/session_service_base.cc
+index bd43fb7..3e5fd7b 100644
+--- a/chrome/browser/sessions/session_service_base.cc
++++ b/chrome/browser/sessions/session_service_base.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <stddef.h>
+ 
++#include <map>
+ #include <memory>
+ #include <set>
+ #include <utility>
+@@ -29,6 +30,9 @@
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/browser_init_state.h"
+ #include "chrome/browser/ui/browser_window.h"
++#include "chrome/browser/ui/arcium/tab_provenance.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+ #include "chrome/browser/ui/startup/startup_browser_creator.h"
+@@ -681,16 +685,16 @@ void SessionServiceBase::BuildCommandsForTab(
+                                                    index_in_window));
+   }
+ 
++  std::map<std::string, std::string> extra_data;
+   if (is_pinned) {
+     command_storage_manager()->AppendRebuildCommand(
+         sessions::CreatePinnedStateCommand(session_id, true));
+-
+-    // Tab extra data is otherwise lost when commands are rebuilt.
+-    for (const auto& [key, value] :
+-         helium_pins::HeliumPinsTabController::GetSessionExtraData(tab)) {
+-      command_storage_manager()->AppendRebuildCommand(
+-          sessions::CreateAddTabExtraDataCommand(session_id, key, value));
+-    }
++    extra_data = helium_pins::HeliumPinsTabController::GetSessionExtraData(tab);
++  }
++  arcium::TabProvenance::PopulateExtraData(tab, &extra_data);
++  for (const auto& [key, value] : extra_data) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddTabExtraDataCommand(session_id, key, value));
+   }
+ 
+   // Record the association between the sessionStorage namespace and the tab.
+@@ -742,6 +746,18 @@ void SessionServiceBase::BuildCommandsForBrowser(
+           browser->GetSessionID(),
+           BrowserWindow::FromBrowser(browser)->IsVisibleOnAllWorkspaces()));
+ 
++  if (auto* space_service = helium::HeliumSpaceServiceFactory::GetForProfile(
++          browser->GetProfile())) {
++    const std::string_view space_id =
++        space_service->GetSpaceIdForBrowser(browser);
++    if (!space_id.empty()) {
++      command_storage_manager()->AppendRebuildCommand(
++          sessions::CreateAddWindowExtraDataCommand(
++              browser->GetSessionID(), helium::kHeliumSpaceIdWindowExtraDataKey,
++              std::string(space_id)));
++    }
++  }
++
+   TabStripModel* tab_strip = browser->GetTabStripModel();
+   int persisted_active_index = tab_strip->active_index();
+   content::WebContents* const active_contents = tab_strip->GetActiveWebContents();
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index cb399a7..d65b6de 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -90,6 +90,62 @@ source_set("browser_live_tab_context") {
+ }
+ 
+ if (!is_android) {
++  source_set("arcium_optional_navigation") {
++    public = [ "arcium/optional_navigation.h" ]
++    sources = [ "arcium/optional_navigation.cc" ]
++    public_deps = [
++      "//base",
++      "//content/public/browser",
++    ]
++  }
++
++  executable("arcium_optional_navigation_tests") {
++    testonly = true
++    sources = [ "arcium/optional_navigation_unittest.cc" ]
++    deps = [
++      ":arcium_optional_navigation",
++      "//content/public/common",
++      "//testing/gtest",
++      "//testing/gtest:gtest_main",
++      "//ui/base",
++      "//url",
++    ]
++  }
++
++  source_set("arcium_spaces") {
++    public = [
++      "arcium/tab_provenance.h",
++      "helium/helium_space.h",
++      "helium/helium_space_service.h",
++      "helium/helium_space_service_factory.h",
++    ]
++    sources = [
++      "arcium/tab_provenance.cc",
++      "helium/helium_space.cc",
++      "helium/helium_space_service.cc",
++      "helium/helium_space_service_factory.cc",
++    ]
++    public_deps = [
++      "//base",
++      "//chrome/browser/profiles:profile",
++      "//chrome/browser/ui/browser_window",
++      "//components/keyed_service/core",
++      "//content/public/browser",
++    ]
++    deps = [
++      ":browser_tabstrip",
++      "//chrome/browser/sessions",
++      "//chrome/browser/ui/browser_window:create_browser_window",
++      "//chrome/browser/ui/tabs:tab_strip",
++      "//chrome/common:constants",
++      "//components/pref_registry",
++      "//components/prefs",
++      "//components/sessions",
++      "//ui/base",
++      "//url",
++    ]
++  }
++
+   source_set("browser_tabstrip") {
+     public = [ "browser_tabstrip.h" ]
+     public_deps = [
+@@ -498,6 +554,7 @@ if (!is_android) {
+     sources = [ "browser_tabrestore.cc" ]
+     public_deps = [ ":browser_tabrestore" ]
+     deps = [
++      ":arcium_spaces",
+       ":browser_window_header",
+       ":tab_ui_helper",
+       "//base",
+@@ -557,6 +614,7 @@ if (!is_android) {
+     sources = [ "browser_live_tab_context.cc" ]
+     public_deps = [ ":browser_live_tab_context" ]
+     deps = [
++      ":arcium_spaces",
+       ":browser_commands",
+       ":browser_init_state",
+       ":browser_tab_strip",
+diff --git a/chrome/browser/ui/arcium/optional_navigation.cc b/chrome/browser/ui/arcium/optional_navigation.cc
+new file mode 100644
+index 0000000..30469aa
+--- /dev/null
++++ b/chrome/browser/ui/arcium/optional_navigation.cc
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Arcium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/arcium/optional_navigation.h"
++
++#include <utility>
++
++#include "base/no_destructor.h"
++
++namespace arcium {
++namespace {
++
++OptionalNavigationHandler& GetHandler() {
++  static base::NoDestructor<OptionalNavigationHandler> handler;
++  return *handler;
++}
++
++}  // namespace
++
++void SetOptionalNavigationHandler(OptionalNavigationHandler handler) {
++  GetHandler() = std::move(handler);
++}
++
++bool MaybeHandleOptionalNavigation(Profile* profile,
++                                   const content::OpenURLParams& params) {
++  OptionalNavigationHandler& handler = GetHandler();
++  return handler && handler.Run(profile, params);
++}
++
++}  // namespace arcium
+diff --git a/chrome/browser/ui/arcium/optional_navigation.h b/chrome/browser/ui/arcium/optional_navigation.h
+new file mode 100644
+index 0000000..9a0e1d8
+--- /dev/null
++++ b/chrome/browser/ui/arcium/optional_navigation.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Arcium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_ARCIUM_OPTIONAL_NAVIGATION_H_
++#define CHROME_BROWSER_UI_ARCIUM_OPTIONAL_NAVIGATION_H_
++
++#include "base/functional/callback.h"
++#include "content/public/browser/page_navigator.h"
++
++class Profile;
++
++namespace arcium {
++
++// Optional features can install a handler for navigation that a caller has
++// already decided may leave the normal browser path. An empty handler always
++// falls through to normal Chromium navigation.
++using OptionalNavigationHandler =
++    base::RepeatingCallback<bool(Profile*, const content::OpenURLParams&)>;
++
++void SetOptionalNavigationHandler(OptionalNavigationHandler handler);
++bool MaybeHandleOptionalNavigation(Profile* profile,
++                                   const content::OpenURLParams& params);
++
++}  // namespace arcium
++
++#endif  // CHROME_BROWSER_UI_ARCIUM_OPTIONAL_NAVIGATION_H_
+diff --git a/chrome/browser/ui/arcium/optional_navigation_unittest.cc b/chrome/browser/ui/arcium/optional_navigation_unittest.cc
+new file mode 100644
+index 0000000..d028aa3
+--- /dev/null
++++ b/chrome/browser/ui/arcium/optional_navigation_unittest.cc
+@@ -0,0 +1,78 @@
++// Copyright 2026 The Arcium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/arcium/optional_navigation.h"
++
++#include "base/functional/bind.h"
++#include "content/public/common/referrer.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace arcium {
++namespace {
++
++class OptionalNavigationTest : public testing::Test {
++ protected:
++  void SetUp() override { SetOptionalNavigationHandler({}); }
++  void TearDown() override { SetOptionalNavigationHandler({}); }
++};
++
++content::OpenURLParams MakeParams(const GURL& url) {
++  return content::OpenURLParams(
++      url,
++      content::Referrer(GURL("https://source.test/page"),
++                        network::mojom::ReferrerPolicy::kStrictOrigin),
++      WindowOpenDisposition::kCurrentTab, ui::PAGE_TRANSITION_LINK,
++      /*is_renderer_initiated=*/true,
++      /*started_from_context_menu=*/true);
++}
++
++TEST_F(OptionalNavigationTest, FallsThroughWithoutHandler) {
++  EXPECT_FALSE(MaybeHandleOptionalNavigation(
++      /*profile=*/nullptr, MakeParams(GURL("https://example.test/"))));
++}
++
++TEST_F(OptionalNavigationTest, PreservesNavigationContext) {
++  bool called = false;
++  SetOptionalNavigationHandler(base::BindRepeating(
++      [](bool* called, Profile* profile, const content::OpenURLParams& params) {
++        *called = true;
++        EXPECT_EQ(nullptr, profile);
++        EXPECT_EQ(GURL("https://example.test/peek"), params.url);
++        EXPECT_EQ(GURL("https://source.test/page"), params.referrer.url);
++        EXPECT_EQ(
++            static_cast<int>(network::mojom::ReferrerPolicy::kStrictOrigin),
++            static_cast<int>(params.referrer.policy));
++        EXPECT_TRUE(params.initiator_origin.has_value());
++        if (params.initiator_origin) {
++          EXPECT_EQ(url::Origin::Create(GURL("https://source.test")),
++                    *params.initiator_origin);
++        }
++        EXPECT_TRUE(params.is_renderer_initiated);
++        EXPECT_TRUE(params.started_from_context_menu);
++        EXPECT_TRUE(params.user_gesture);
++        return true;
++      },
++      &called));
++
++  content::OpenURLParams params = MakeParams(GURL("https://example.test/peek"));
++  params.initiator_origin = url::Origin::Create(GURL("https://source.test"));
++  params.user_gesture = true;
++  EXPECT_TRUE(MaybeHandleOptionalNavigation(/*profile=*/nullptr, params));
++  EXPECT_TRUE(called);
++}
++
++TEST_F(OptionalNavigationTest, PreservesFallthroughFromInstalledHandler) {
++  SetOptionalNavigationHandler(base::BindRepeating(
++      [](Profile*, const content::OpenURLParams&) { return false; }));
++
++  EXPECT_FALSE(MaybeHandleOptionalNavigation(
++      /*profile=*/nullptr, MakeParams(GURL("https://example.test/"))));
++}
++
++}  // namespace
++}  // namespace arcium
+diff --git a/chrome/browser/ui/arcium/tab_provenance.cc b/chrome/browser/ui/arcium/tab_provenance.cc
+new file mode 100644
+index 0000000..061e631
+--- /dev/null
++++ b/chrome/browser/ui/arcium/tab_provenance.cc
+@@ -0,0 +1,108 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/arcium/tab_provenance.h"
++
++#include <utility>
++
++#include "base/check.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/session_service.h"
++#include "chrome/browser/sessions/session_service_factory.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "content/public/browser/web_contents.h"
++
++namespace arcium {
++
++namespace {
++
++constexpr char kSourceKey[] = "arcium.provenance.source";
++constexpr char kCollectionIdKey[] = "arcium.provenance.collection_id";
++constexpr char kItemIdKey[] = "arcium.provenance.item_id";
++
++}  // namespace
++
++TabProvenance::TabProvenance(content::WebContents* web_contents,
++                             std::string source,
++                             std::string collection_id,
++                             std::string item_id)
++    : content::WebContentsUserData<TabProvenance>(*web_contents),
++      source_(std::move(source)),
++      collection_id_(std::move(collection_id)),
++      item_id_(std::move(item_id)) {
++  CHECK(!source_.empty());
++  CHECK(!collection_id_.empty());
++  CHECK(!item_id_.empty());
++}
++
++TabProvenance::~TabProvenance() = default;
++
++// static
++void TabProvenance::Set(content::WebContents* web_contents,
++                        std::string source,
++                        std::string collection_id,
++                        std::string item_id) {
++  CHECK(web_contents);
++  CreateForWebContents(web_contents, std::move(source),
++                       std::move(collection_id), std::move(item_id));
++  FromWebContents(web_contents)->Persist();
++}
++
++// static
++void TabProvenance::RestoreFromExtraData(
++    content::WebContents* web_contents,
++    const std::map<std::string, std::string>& extra_data) {
++  const auto source = extra_data.find(kSourceKey);
++  const auto collection_id = extra_data.find(kCollectionIdKey);
++  const auto item_id = extra_data.find(kItemIdKey);
++  if (source == extra_data.end() || collection_id == extra_data.end() ||
++      item_id == extra_data.end() || source->second.empty() ||
++      collection_id->second.empty() || item_id->second.empty()) {
++    return;
++  }
++  CreateForWebContents(web_contents, source->second, collection_id->second,
++                       item_id->second);
++}
++
++// static
++void TabProvenance::PopulateExtraData(
++    content::WebContents* web_contents,
++    std::map<std::string, std::string>* extra_data) {
++  CHECK(web_contents);
++  CHECK(extra_data);
++  const auto* provenance = FromWebContents(web_contents);
++  if (!provenance) {
++    return;
++  }
++  extra_data->insert_or_assign(kSourceKey, provenance->source());
++  extra_data->insert_or_assign(kCollectionIdKey, provenance->collection_id());
++  extra_data->insert_or_assign(kItemIdKey, provenance->item_id());
++}
++
++void TabProvenance::Persist() {
++  Profile* profile =
++      Profile::FromBrowserContext(GetWebContents().GetBrowserContext());
++  SessionService* session_service =
++      SessionServiceFactory::GetForProfile(profile);
++  if (!session_service) {
++    return;
++  }
++
++  const SessionID window_id =
++      sessions::SessionTabHelper::IdForWindowContainingTab(&GetWebContents());
++  const SessionID tab_id =
++      sessions::SessionTabHelper::IdForTab(&GetWebContents());
++  if (!window_id.is_valid() || !tab_id.is_valid()) {
++    return;
++  }
++
++  session_service->AddTabExtraData(window_id, tab_id, kSourceKey, source_);
++  session_service->AddTabExtraData(window_id, tab_id, kCollectionIdKey,
++                                   collection_id_);
++  session_service->AddTabExtraData(window_id, tab_id, kItemIdKey, item_id_);
++}
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(TabProvenance);
++
++}  // namespace arcium
+diff --git a/chrome/browser/ui/arcium/tab_provenance.h b/chrome/browser/ui/arcium/tab_provenance.h
+new file mode 100644
+index 0000000..ddc2484
+--- /dev/null
++++ b/chrome/browser/ui/arcium/tab_provenance.h
+@@ -0,0 +1,59 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_ARCIUM_TAB_PROVENANCE_H_
++#define CHROME_BROWSER_UI_ARCIUM_TAB_PROVENANCE_H_
++
++#include <map>
++#include <string>
++
++#include "content/public/browser/web_contents_user_data.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace arcium {
++
++// Identifies a tab owned by an external data source. Feature patches use this
++// identity to reconcile their own tabs without disturbing user-created tabs.
++class TabProvenance : public content::WebContentsUserData<TabProvenance> {
++ public:
++  TabProvenance(const TabProvenance&) = delete;
++  TabProvenance& operator=(const TabProvenance&) = delete;
++  ~TabProvenance() override;
++
++  static void Set(content::WebContents* web_contents,
++                  std::string source,
++                  std::string collection_id,
++                  std::string item_id);
++  static void RestoreFromExtraData(
++      content::WebContents* web_contents,
++      const std::map<std::string, std::string>& extra_data);
++  static void PopulateExtraData(content::WebContents* web_contents,
++                                std::map<std::string, std::string>* extra_data);
++
++  const std::string& source() const { return source_; }
++  const std::string& collection_id() const { return collection_id_; }
++  const std::string& item_id() const { return item_id_; }
++
++ private:
++  friend class content::WebContentsUserData<TabProvenance>;
++  TabProvenance(content::WebContents* web_contents,
++                std::string source,
++                std::string collection_id,
++                std::string item_id);
++
++  void Persist();
++
++  const std::string source_;
++  const std::string collection_id_;
++  const std::string item_id_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++}  // namespace arcium
++
++#endif  // CHROME_BROWSER_UI_ARCIUM_TAB_PROVENANCE_H_
+diff --git a/chrome/browser/ui/browser_live_tab_context.cc b/chrome/browser/ui/browser_live_tab_context.cc
+index c42447b..4d35aed 100644
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -25,6 +25,7 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_init_state.h"
+ #include "chrome/browser/ui/browser_tab_strip_model_delegate.h"
++#include "chrome/browser/ui/arcium/tab_provenance.h"
+ #include "chrome/browser/ui/browser_tabrestore.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -32,6 +33,8 @@
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+@@ -260,6 +263,7 @@ std::map<std::string, std::string> BrowserLiveTabContext::GetExtraDataForTab(
+               &browser_.get())) {
+     extra_data.merge(contextual_tasks_controller->GetTabRestoreData(tab));
+   }
++  arcium::TabProvenance::PopulateExtraData(tab->GetContents(), &extra_data);
+   extra_data.merge(helium_pins::HeliumPinsTabController::GetSessionExtraData(
+       tab->GetContents()));
+ 
+@@ -269,6 +273,10 @@ std::map<std::string, std::string> BrowserLiveTabContext::GetExtraDataForTab(
+ std::map<std::string, std::string>
+ BrowserLiveTabContext::GetExtraDataForWindow() const {
+   std::map<std::string, std::string> data;
++  if (auto* service =
++          helium::HeliumSpaceServiceFactory::GetForProfile(&profile_.get())) {
++    service->AddSpaceToSessionExtraData(&browser_.get(), &data);
++  }
+ 
+   if (base::FeatureList::IsEnabled(features::kTabGroupsFocusing)) {
+     if (std::optional<tab_groups::TabGroupId> focused_group =
+@@ -638,6 +646,10 @@ sessions::LiveTabContext* BrowserLiveTabContext::Create(
+ 
+   BrowserWindowInterface* browser =
+       CreateBrowserWindow(std::move(*create_params));
++  if (auto* service =
++          helium::HeliumSpaceServiceFactory::GetForProfile(profile)) {
++    service->RestoreSpaceForBrowserFromSession(browser, extra_data);
++  }
+ 
+   return BrowserLiveTabContext::From(browser);
+ }
+diff --git a/chrome/browser/ui/browser_tabrestore.cc b/chrome/browser/ui/browser_tabrestore.cc
+index 23486a6..3ec0005 100644
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/sessions/session_service_base.h"
+ #include "chrome/browser/sessions/session_service_lookup.h"
+ #include "chrome/browser/ui/browser_window.h"
++#include "chrome/browser/ui/arcium/tab_provenance.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_activation_tracker.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+@@ -93,6 +94,7 @@ std::unique_ptr<WebContents> CreateRestoredTab(
+       web_contents.get(), extra_data);
+   send_tab_to_self::SendTabToSelfActivationTracker::RestoreFromExtraData(
+       web_contents.get(), extra_data);
++  arcium::TabProvenance::RestoreFromExtraData(web_contents.get(), extra_data);
+   helium_pins::HeliumPinsTabController::StashRestoredState(web_contents.get(),
+                                                            extra_data);
+ 
+diff --git a/chrome/browser/ui/helium/helium_space.cc b/chrome/browser/ui/helium/helium_space.cc
+new file mode 100644
+index 0000000..79ba5eb
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_space.cc
+@@ -0,0 +1,112 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_space.h"
++
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
++#include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "ui/base/base_window.h"
++#include "url/gurl.h"
++
++namespace helium {
++
++namespace {
++
++constexpr char kIdKey[] = "id";
++constexpr char kNameKey[] = "name";
++
++base::DictValue* FindSpaceRecord(base::ListValue& records,
++                                 const std::string& id) {
++  for (base::Value& value : records) {
++    base::DictValue* record = value.GetIfDict();
++    const std::string* record_id =
++        record ? record->FindString(kIdKey) : nullptr;
++    if (record_id && *record_id == id) {
++      return record;
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace
++
++HeliumSpace::HeliumSpace(Profile* profile, std::string id, std::u16string name)
++    : profile_(profile), id_(std::move(id)), name_(std::move(name)) {}
++
++HeliumSpace::~HeliumSpace() = default;
++
++void HeliumSpace::SetName(std::u16string name) {
++  name_ = name.empty() ? u"Space" : std::move(name);
++  ScopedListPrefUpdate update(profile_->GetPrefs(), kHeliumSpacesPref);
++  if (base::DictValue* record = FindSpaceRecord(update.Get(), id_)) {
++    record->Set(kNameKey, base::UTF16ToUTF8(name_));
++  }
++}
++
++BrowserWindowInterface* HeliumSpace::GetPrimaryBrowser() const {
++  BrowserWindowInterface* match = nullptr;
++  auto* space_service = HeliumSpaceServiceFactory::GetForProfile(profile_);
++  if (!space_service) {
++    return nullptr;
++  }
++  ProfileBrowserCollection::GetForProfile(profile_)->ForEach(
++      [this, space_service, &match](BrowserWindowInterface* window) {
++        if (window->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++          return true;
++        }
++        const std::string_view browser_space_id =
++            space_service->GetSpaceIdForBrowser(window);
++        if (browser_space_id == id_) {
++          match = window;
++          return false;
++        }
++        return true;
++      },
++      BrowserCollection::Order::kActivation);
++  return match;
++}
++
++BrowserWindowInterface* HeliumSpace::ActivateOrCreatePrimaryWindow() {
++  auto* space_service = HeliumSpaceServiceFactory::GetForProfile(profile_);
++  if (!space_service) {
++    return nullptr;
++  }
++  space_service->SetActiveSpace(id_);
++  if (BrowserWindowInterface* existing = GetPrimaryBrowser()) {
++    existing->GetWindow()->Show();
++    return existing;
++  }
++
++  if (GetBrowserWindowCreationStatusForProfile(*profile_) !=
++      BrowserWindowInterface::CreationStatus::kOk) {
++    return nullptr;
++  }
++  if (profile_->ShutdownStarted()) {
++    return nullptr;
++  }
++
++  BrowserWindowCreateParams params(*profile_, true);
++  params.should_trigger_session_restore = false;
++  BrowserWindowInterface* browser = CreateBrowserWindow(std::move(params));
++  if (!browser) {
++    return nullptr;
++  }
++  space_service->SetSpaceForBrowser(browser, id_);
++
++  if (browser->GetTabStripModel()->empty()) {
++    chrome::AddTabAt(browser, GURL(), -1, true);
++  }
++  browser->GetWindow()->Show();
++  return browser;
++}
++
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_space.h b/chrome/browser/ui/helium/helium_space.h
+new file mode 100644
+index 0000000..00b6744
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_space.h
+@@ -0,0 +1,45 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_H_
++
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++class BrowserWindowInterface;
++class Profile;
++
++namespace helium {
++
++// User-facing browsing context within a Chromium Profile.
++class HeliumSpace {
++ public:
++  HeliumSpace(Profile* profile, std::string id, std::u16string name);
++  HeliumSpace(const HeliumSpace&) = delete;
++  HeliumSpace& operator=(const HeliumSpace&) = delete;
++  ~HeliumSpace();
++
++  Profile* profile() const { return profile_; }
++
++  const std::string& id() const { return id_; }
++  const std::u16string& name() const { return name_; }
++
++  void SetName(std::u16string name);
++
++  // Primary TYPE_NORMAL tabbed window for this Space, if any.
++  BrowserWindowInterface* GetPrimaryBrowser() const;
++
++  // Activate the primary window, or create one when missing.
++  BrowserWindowInterface* ActivateOrCreatePrimaryWindow();
++
++ private:
++  raw_ptr<Profile> profile_;
++  std::string id_;
++  std::u16string name_;
++};
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_H_
+diff --git a/chrome/browser/ui/helium/helium_space_service.cc b/chrome/browser/ui/helium/helium_space_service.cc
+new file mode 100644
+index 0000000..3d235fc
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_space_service.cc
+@@ -0,0 +1,214 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_space_service.h"
++
++#include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/session_service.h"
++#include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
++#include "chrome/browser/ui/helium/helium_space.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++
++namespace helium {
++
++HeliumSpaceService::HeliumSpaceService(Profile* profile) : profile_(profile) {
++  auto* browser_collection = ProfileBrowserCollection::GetForProfile(profile_);
++  browser_collection_observation_.Observe(browser_collection);
++  LoadSpaces();
++  EnsureDefaultSpace();
++  // The service can be created while the first BrowserView is being assembled,
++  // after its creation notification. Adopt that window immediately as well as
++  // observing later windows.
++  OnBrowserCreated(browser_collection->FindTabbedBrowser());
++}
++
++HeliumSpaceService::~HeliumSpaceService() = default;
++
++void HeliumSpaceService::LoadSpaces() {
++  constexpr char kIdKey[] = "id";
++  constexpr char kNameKey[] = "name";
++  for (const base::Value& value :
++       profile_->GetPrefs()->GetList(kHeliumSpacesPref)) {
++    const base::DictValue* record = value.GetIfDict();
++    if (!record) {
++      continue;
++    }
++    const std::string* id = record->FindString(kIdKey);
++    const std::string* name = record->FindString(kNameKey);
++    if (!id || id->empty()) {
++      continue;
++    }
++    spaces_.push_back(std::make_unique<HeliumSpace>(
++        profile_, *id, name ? base::UTF8ToUTF16(*name) : u"Space"));
++  }
++}
++
++void HeliumSpaceService::EnsureDefaultSpace() {
++  if (!spaces_.empty()) {
++    if (profile_->GetPrefs()->GetString(kHeliumActiveSpaceIdPref).empty()) {
++      SetActiveSpace(spaces_.front()->id());
++    }
++    return;
++  }
++
++  PrefService* prefs = profile_->GetPrefs();
++  std::string id = prefs->GetString(prefs::kHeliumSpaceId);
++  if (id.empty()) {
++    id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++  }
++  const std::string& legacy_name = prefs->GetString(prefs::kHeliumSpaceName);
++  GetOrCreateSpace(std::move(id), legacy_name.empty()
++                                      ? u"Space"
++                                      : base::UTF8ToUTF16(legacy_name));
++}
++
++HeliumSpace* HeliumSpaceService::GetDefaultSpace() {
++  EnsureDefaultSpace();
++  return spaces_.front().get();
++}
++
++const HeliumSpace* HeliumSpaceService::GetDefaultSpace() const {
++  return spaces_.empty() ? nullptr : spaces_.front().get();
++}
++
++HeliumSpace* HeliumSpaceService::GetActiveSpace() {
++  EnsureDefaultSpace();
++  const std::string& active_id =
++      profile_->GetPrefs()->GetString(kHeliumActiveSpaceIdPref);
++  if (HeliumSpace* active = GetSpaceById(active_id)) {
++    return active;
++  }
++  return spaces_.front().get();
++}
++
++HeliumSpace* HeliumSpaceService::GetSpaceById(std::string_view id) {
++  for (const auto& space : spaces_) {
++    if (space->id() == id) {
++      return space.get();
++    }
++  }
++  return nullptr;
++}
++
++HeliumSpace* HeliumSpaceService::GetOrCreateSpace(std::string id,
++                                                  std::u16string name) {
++  if (HeliumSpace* existing = GetSpaceById(id)) {
++    existing->SetName(std::move(name));
++    return existing;
++  }
++
++  base::DictValue record;
++  record.Set("id", id);
++  record.Set("name", base::UTF16ToUTF8(name.empty() ? u"Space" : name));
++  base::ListValue records =
++      profile_->GetPrefs()->GetList(kHeliumSpacesPref).Clone();
++  records.Append(std::move(record));
++  profile_->GetPrefs()->SetList(kHeliumSpacesPref, std::move(records));
++
++  spaces_.push_back(std::make_unique<HeliumSpace>(
++      profile_, std::move(id), name.empty() ? u"Space" : std::move(name)));
++  if (spaces_.size() == 1u) {
++    SetActiveSpace(spaces_.front()->id());
++  }
++  return spaces_.back().get();
++}
++
++void HeliumSpaceService::SetActiveSpace(std::string_view id) {
++  if (GetSpaceById(id)) {
++    profile_->GetPrefs()->SetString(kHeliumActiveSpaceIdPref, std::string(id));
++  }
++}
++
++void HeliumSpaceService::SetSpaceForBrowser(BrowserWindowInterface* browser,
++                                            std::string_view id) {
++  if (!browser || browser->GetProfile() != profile_ ||
++      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL || !GetSpaceById(id)) {
++    return;
++  }
++  const std::string space_id(id);
++  browser_space_ids_[browser] = space_id;
++  if (SessionService* sessions =
++          SessionServiceFactory::GetForProfile(profile_)) {
++    sessions->AddWindowExtraData(browser->GetSessionID(),
++                                 kHeliumSpaceIdWindowExtraDataKey, space_id);
++  }
++}
++
++bool HeliumSpaceService::RestoreSpaceForBrowserFromSession(
++    BrowserWindowInterface* browser,
++    const std::map<std::string, std::string>& extra_data) {
++  const auto found = extra_data.find(kHeliumSpaceIdWindowExtraDataKey);
++  if (found == extra_data.end() || !browser || browser->GetProfile() != profile_ ||
++      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL || !GetSpaceById(found->second)) {
++    return false;
++  }
++  SetSpaceForBrowser(browser, found->second);
++  return true;
++}
++
++void HeliumSpaceService::AddSpaceToSessionExtraData(
++    BrowserWindowInterface* browser,
++    std::map<std::string, std::string>* extra_data) const {
++  if (!extra_data) {
++    return;
++  }
++  const std::string_view space_id = GetSpaceIdForBrowser(browser);
++  if (space_id.empty()) {
++    extra_data->erase(kHeliumSpaceIdWindowExtraDataKey);
++    return;
++  }
++  extra_data->insert_or_assign(kHeliumSpaceIdWindowExtraDataKey,
++                               std::string(space_id));
++}
++
++std::string_view HeliumSpaceService::GetSpaceIdForBrowser(
++    BrowserWindowInterface* browser) const {
++  auto found = browser_space_ids_.find(browser);
++  return found == browser_space_ids_.end() ? std::string_view()
++                                           : std::string_view(found->second);
++}
++
++std::vector<HeliumSpace*> HeliumSpaceService::GetSpaces() {
++  EnsureDefaultSpace();
++  std::vector<HeliumSpace*> result;
++  result.reserve(spaces_.size());
++  for (const auto& space : spaces_) {
++    result.push_back(space.get());
++  }
++  return result;
++}
++
++void HeliumSpaceService::OnBrowserCreated(BrowserWindowInterface* browser) {
++  if (!browser || browser->GetProfile() != profile_ ||
++      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
++      !GetSpaceIdForBrowser(browser).empty()) {
++    return;
++  }
++  if (HeliumSpace* active_space = GetActiveSpace()) {
++    SetSpaceForBrowser(browser, active_space->id());
++  }
++}
++
++void HeliumSpaceService::OnBrowserActivated(BrowserWindowInterface* browser) {
++  OnBrowserCreated(browser);
++  if (!browser || browser->GetProfile() != profile_ ||
++      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++    return;
++  }
++  const std::string_view space_id = GetSpaceIdForBrowser(browser);
++  if (!space_id.empty()) {
++    SetActiveSpace(space_id);
++  }
++}
++
++void HeliumSpaceService::OnBrowserClosed(BrowserWindowInterface* browser) {
++  browser_space_ids_.erase(browser);
++}
++
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_space_service.h b/chrome/browser/ui/helium/helium_space_service.h
+new file mode 100644
+index 0000000..07d6d42
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_space_service.h
+@@ -0,0 +1,77 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_SERVICE_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_SERVICE_H_
++
++#include <map>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/scoped_observation.h"
++#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
++#include "components/keyed_service/core/keyed_service.h"
++
++class Profile;
++class BrowserWindowInterface;
++class ProfileBrowserCollection;
++
++namespace helium {
++
++inline constexpr char kHeliumSpacesPref[] = "helium.spaces";
++inline constexpr char kHeliumActiveSpaceIdPref[] = "helium.active_space_id";
++inline constexpr char kHeliumSpaceIdWindowExtraDataKey[] = "helium_space_id";
++
++class HeliumSpace;
++
++// Profile-scoped owner of ordered Helium Spaces. Profile identity stays an
++// implementation detail; Spaces are the user-facing browsing contexts.
++class HeliumSpaceService : public KeyedService,
++                           public BrowserCollectionObserver {
++ public:
++  explicit HeliumSpaceService(Profile* profile);
++  HeliumSpaceService(const HeliumSpaceService&) = delete;
++  HeliumSpaceService& operator=(const HeliumSpaceService&) = delete;
++  ~HeliumSpaceService() override;
++
++  // Always non-null after construction.
++  HeliumSpace* GetDefaultSpace();
++  const HeliumSpace* GetDefaultSpace() const;
++  HeliumSpace* GetActiveSpace();
++  HeliumSpace* GetSpaceById(std::string_view id);
++  HeliumSpace* GetOrCreateSpace(std::string id, std::u16string name);
++  void SetActiveSpace(std::string_view id);
++  void SetSpaceForBrowser(BrowserWindowInterface* browser, std::string_view id);
++  bool RestoreSpaceForBrowserFromSession(
++      BrowserWindowInterface* browser,
++      const std::map<std::string, std::string>& extra_data);
++  void AddSpaceToSessionExtraData(
++      BrowserWindowInterface* browser,
++      std::map<std::string, std::string>* extra_data) const;
++  std::string_view GetSpaceIdForBrowser(BrowserWindowInterface* browser) const;
++
++  std::vector<HeliumSpace*> GetSpaces();
++
++  // BrowserCollectionObserver:
++  void OnBrowserCreated(BrowserWindowInterface* browser) override;
++  void OnBrowserActivated(BrowserWindowInterface* browser) override;
++  void OnBrowserClosed(BrowserWindowInterface* browser) override;
++
++ private:
++  void LoadSpaces();
++  void EnsureDefaultSpace();
++
++  raw_ptr<Profile> profile_;
++  std::vector<std::unique_ptr<HeliumSpace>> spaces_;
++  std::map<BrowserWindowInterface*, std::string> browser_space_ids_;
++  base::ScopedObservation<ProfileBrowserCollection, BrowserCollectionObserver>
++      browser_collection_observation_{this};
++};
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_SERVICE_H_
+diff --git a/chrome/browser/ui/helium/helium_space_service_factory.cc b/chrome/browser/ui/helium/helium_space_service_factory.cc
+new file mode 100644
+index 0000000..37c8572
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_space_service_factory.cc
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
++
++#include "base/no_destructor.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/common/pref_names.h"
++#include "components/pref_registry/pref_registry_syncable.h"
++
++namespace helium {
++
++// static
++HeliumSpaceService* HeliumSpaceServiceFactory::GetForProfile(Profile* profile) {
++  return static_cast<HeliumSpaceService*>(
++      GetInstance()->GetServiceForBrowserContext(profile, true));
++}
++
++// static
++HeliumSpaceServiceFactory* HeliumSpaceServiceFactory::GetInstance() {
++  static base::NoDestructor<HeliumSpaceServiceFactory> instance;
++  return instance.get();
++}
++
++HeliumSpaceServiceFactory::HeliumSpaceServiceFactory()
++    : ProfileKeyedServiceFactory(
++          "HeliumSpaceService",
++          ProfileSelections::Builder()
++              .WithRegular(ProfileSelection::kOriginalOnly)
++              .WithGuest(ProfileSelection::kOriginalOnly)
++              .WithAshInternals(ProfileSelection::kOriginalOnly)
++              .Build()) {}
++
++HeliumSpaceServiceFactory::~HeliumSpaceServiceFactory() = default;
++
++std::unique_ptr<KeyedService>
++HeliumSpaceServiceFactory::BuildServiceInstanceForBrowserContext(
++    content::BrowserContext* context) const {
++  return std::make_unique<HeliumSpaceService>(static_cast<Profile*>(context));
++}
++
++bool HeliumSpaceServiceFactory::ServiceIsCreatedWithBrowserContext() const {
++  return true;
++}
++
++bool HeliumSpaceServiceFactory::ServiceIsNULLWhileTesting() const {
++  return true;
++}
++
++void HeliumSpaceServiceFactory::RegisterProfilePrefs(
++    user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterStringPref(prefs::kHeliumSpaceId, std::string());
++  registry->RegisterStringPref(prefs::kHeliumSpaceName, std::string());
++  registry->RegisterListPref(kHeliumSpacesPref);
++  registry->RegisterStringPref(kHeliumActiveSpaceIdPref, std::string());
++}
++
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_space_service_factory.h b/chrome/browser/ui/helium/helium_space_service_factory.h
+new file mode 100644
+index 0000000..7e8c2e1
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_space_service_factory.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_SERVICE_FACTORY_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_SERVICE_FACTORY_H_
++
++#include "chrome/browser/profiles/profile_keyed_service_factory.h"
++
++namespace base {
++template <typename T>
++class NoDestructor;
++}  // namespace base
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}
++
++namespace helium {
++
++class HeliumSpaceService;
++
++class HeliumSpaceServiceFactory : public ProfileKeyedServiceFactory {
++ public:
++  static HeliumSpaceService* GetForProfile(Profile* profile);
++  static HeliumSpaceServiceFactory* GetInstance();
++
++  HeliumSpaceServiceFactory(const HeliumSpaceServiceFactory&) = delete;
++  HeliumSpaceServiceFactory& operator=(const HeliumSpaceServiceFactory&) =
++      delete;
++
++ private:
++  friend base::NoDestructor<HeliumSpaceServiceFactory>;
++
++  HeliumSpaceServiceFactory();
++  ~HeliumSpaceServiceFactory() override;
++
++  // BrowserContextKeyedServiceFactory:
++  std::unique_ptr<KeyedService> BuildServiceInstanceForBrowserContext(
++      content::BrowserContext* context) const override;
++  bool ServiceIsCreatedWithBrowserContext() const override;
++  bool ServiceIsNULLWhileTesting() const override;
++  void RegisterProfilePrefs(
++      user_prefs::PrefRegistrySyncable* registry) override;
++};
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_SERVICE_FACTORY_H_
+diff --git a/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
+index 2c21b35..2f3f593 100644
+--- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
+@@ -508,6 +508,7 @@ void BaseTabStripRegionView::OnWidgetVisibilityChanged(views::Widget* widget,
+ 
+ void BaseTabStripRegionView::OnChildrenAdded(
+     const tabs::TabCollectionNodes& handles) {
++  OnTabCollectionChanged();
+   if (new_tab_button_pressed_start_time_.has_value()) {
+     base::UmaHistogramTimes(
+         "TabStrip.TimeToCreateNewTabFromPress",
+@@ -537,10 +538,12 @@ void BaseTabStripRegionView::OnChildrenAdded(
+ }
+ 
+ void BaseTabStripRegionView::OnChildrenRemoved() {
++  OnTabCollectionChanged();
+   hover_tab_selector_->CancelTabTransition();
+ }
+ 
+ void BaseTabStripRegionView::OnChildMoved(TabCollectionNode* moved_node) {
++  OnTabCollectionChanged();
+   hover_tab_selector_->CancelTabTransition();
+   if (tab_strip_view_ && !is_first_window_presentation_) {
+     tab_strip_view_->OnChildMoved(moved_node);
+diff --git a/chrome/browser/ui/views/frame/base_tab_strip_region_view.h b/chrome/browser/ui/views/frame/base_tab_strip_region_view.h
+index 1e5f4fd..bfc2cd0 100644
+--- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.h
+@@ -130,6 +130,7 @@ class BaseTabStripRegionView : public TabStripRegionView,
+ 
+   void RecordNewTabButtonPressed();
+   virtual void OnActiveTabChanged(const tabs::TabInterface* active_tab);
++  virtual void OnTabCollectionChanged() {}
+ 
+   void SetLinkDropArrow(const std::optional<BrowserRootView::DropIndex>& index);
+   virtual gfx::Point GetLinkDropArrowPosition(
+diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+index 3a3228d..20241c6 100644
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -54,6 +54,7 @@
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ #include "chrome/browser/ui/views/tabs/organizer/organizer_panel_view.h"
+ #include "chrome/browser/ui/views/tabs/shared/drop_arrow.h"
++#include "chrome/browser/ui/views/tabs/vertical/vertical_new_tab_button.h"
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h"
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+@@ -70,6 +71,7 @@
+ #include "ui/gfx/geometry/point.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/focus_ring.h"
++#include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/controls/resize_area.h"
+ #include "ui/views/focus/focus_manager.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+@@ -91,6 +93,17 @@ constexpr int kSnapDistance = 15;
+ constexpr int kBottomContainerGap = 2;
+ constexpr int kDefaultWidthSnapDistance = 6;
+ 
++gfx::Size GetTopAnchoredTabStripSize(const views::View* view,
++                                     const views::SizeBounds& size_bounds) {
++  gfx::Size preferred_size = view->GetPreferredSize(views::SizeBounds(
++      size_bounds.width(), views::SizeBound()));
++  if (size_bounds.height().is_bounded()) {
++    preferred_size.set_height(
++        std::min(preferred_size.height(), size_bounds.height().value()));
++  }
++  return preferred_size;
++}
++
+ // Shadow is used in expand-on-hover mode. Shadow radius and opacity are dynamic
+ // and set by the layout.
+ constexpr int kExpandOnHoverShadowElevation = 4;
+@@ -160,16 +173,42 @@ VerticalTabStripRegionView::VerticalTabStripRegionView(
+   const int region_horizontal_padding =
+       GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+ 
++  auto new_tab_button =
++      std::make_unique<VerticalNewTabButton>(browser_view->browser());
++  new_tab_button->SetOnContextMenuWillShowCallback(base::BindRepeating(
++      &VerticalTabStripRegionView::OnNewTabButtonContextMenuWillShow,
++      base::Unretained(this)));
++  new_tab_button->SetOnContextMenuClosedCallback(base::BindRepeating(
++      &VerticalTabStripRegionView::OnNewTabButtonContextMenuClosed,
++      base::Unretained(this)));
++  new_tab_button_pressed_subscription_ =
++      new_tab_button->RegisterWillInvokeActionCallback(base::BindRepeating(
++          &VerticalTabStripRegionView::RecordNewTabButtonPressed,
++          base::Unretained(this)));
++  new_tab_button_ = content_area_view_->AddChildView(std::move(new_tab_button));
++  new_tab_button_->SetProperty(
++      views::kMarginsKey,
++      gfx::Insets::TLBR(kBottomContainerGap, region_horizontal_padding,
++                       kBottomContainerGap, region_horizontal_padding));
++
++  tab_area_spacer_ =
++      content_area_view_->AddChildView(std::make_unique<views::View>());
++  tab_area_spacer_->SetProperty(
++      views::kFlexBehaviorKey,
++      views::FlexSpecification(
++          views::LayoutOrientation::kVertical,
++          views::MinimumFlexSizeRule::kPreferred,
++          views::MaximumFlexSizeRule::kUnbounded)
++          .WithWeight(1));
++
+   bottom_button_container_ = content_area_view_->AddChildView(
+       std::make_unique<VerticalTabStripBottomContainer>(
+-          state_controller_, root_action_item, browser_view->browser(),
+-          base::BindRepeating(
+-              &VerticalTabStripRegionView::RecordNewTabButtonPressed,
+-              base::Unretained(this))));
++          state_controller_, browser_view->browser()));
+   bottom_button_container_->SetProperty(
+       views::kFlexBehaviorKey,
+-      views::FlexSpecification(views::MinimumFlexSizeRule::kPreferred,
+-                               views::MaximumFlexSizeRule::kUnbounded));
++      views::FlexSpecification(views::LayoutOrientation::kVertical,
++                              views::MinimumFlexSizeRule::kPreferred,
++                              views::MaximumFlexSizeRule::kPreferred));
+   bottom_button_container_->SetProperty(
+       views::kMarginsKey,
+       gfx::Insets::TLBR(kBottomContainerGap, region_horizontal_padding,
+@@ -302,6 +341,9 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
+     return false;
+   }
+ 
++  if (content_area_view_->GetVisible() && IsHitInView(new_tab_button_, point)) {
++    return false;
++  }
+   if (content_area_view_->GetVisible() &&
+       IsHitInView(bottom_button_container_, point)) {
+     gfx::Point point_in_child = point;
+@@ -507,7 +549,7 @@ views::View* VerticalTabStripRegionView::GetDefaultFocusableChild() {
+     return GetTabAnchorView(active_tab->GetHandle());
+   }
+ 
+-  return bottom_button_container_;
++  return new_tab_button_;
+ }
+ 
+ gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+@@ -798,6 +840,22 @@ void VerticalTabStripRegionView::OnResize(int resize_amount,
+   }
+ }
+ 
++void VerticalTabStripRegionView::OnNewTabButtonContextMenuWillShow() {
++  new_tab_context_menu_hover_lock_ =
++      GetExpandOnHoverLock(ExpandOnHoverLockType::kKeepCurrentState);
++}
++
++void VerticalTabStripRegionView::OnNewTabButtonContextMenuClosed() {
++  new_tab_context_menu_hover_lock_.reset();
++}
++
++void VerticalTabStripRegionView::OnTabCollectionChanged() {
++  // The tab strip uses content-sized flex behavior so that short tab lists
++  // stay at the top. Its nested scroll views do not propagate preferred-size
++  // changes, so explicitly remeasure the region as tabs are restored or moved.
++  InvalidateLayout();
++}
++
+ void VerticalTabStripRegionView::SetCollapsedStateUpdatedCallback(
+     base::RepeatingCallback<void(bool)> callback) {
+   update_state_controller_collapsed_callback_ = std::move(callback);
+@@ -865,18 +923,17 @@ void VerticalTabStripRegionView::AddTabStripView(
+     std::unique_ptr<views::View> view) {
+   view->SetProperty(
+       views::kFlexBehaviorKey,
+-      views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToMinimum,
+-                               views::MaximumFlexSizeRule::kPreferred));
++      views::FlexSpecification(
++          base::BindRepeating(&GetTopAnchoredTabStripSize)));
+   view->SetProperty(views::kMarginsKey,
+                     gfx::Insets::TLBR(0, 0, kBottomContainerGap, 0));
+ 
+   views::View* const content_parent =
+       content_area_view_ ? content_area_view_.get() : this;
+-  std::optional<size_t> bottom_container_index =
+-      content_parent->GetIndexOf(bottom_button_container_);
+-  CHECK(bottom_container_index.has_value());
+-  content_parent->AddChildViewAt(std::move(view),
+-                                 bottom_container_index.value());
++  std::optional<size_t> new_tab_button_index =
++      content_parent->GetIndexOf(new_tab_button_);
++  CHECK(new_tab_button_index.has_value());
++  content_parent->AddChildViewAt(std::move(view), new_tab_button_index.value());
+ 
+   // Pre-set the animation values to the appropriate state.
+   auto* const animation_controller =
+diff --git a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+index 52b8a0b..2e1fbbb 100644
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -36,6 +36,7 @@
+ #include "ui/views/layout/delegating_layout_manager.h"
+ 
+ class BrowserView;
++class VerticalNewTabButton;
+ class VerticalTabStripBottomContainer;
+ class VerticalTabStripFocusSwipeController;
+ class ShadowFrameView;
+@@ -45,6 +46,7 @@ class VerticalTabStripStateController;
+ }  // namespace tabs
+ 
+ namespace views {
++class MenuRunner;
+ class ResizeArea;
+ class Separator;
+ class View;
+@@ -221,6 +223,9 @@ class VerticalTabStripRegionView final
+   void OnOmniboxPopupVisibilityChanged(bool is_open) override;
+ 
+   void OnActiveTabChanged(const tabs::TabInterface* active_tab) override;
++  void OnTabCollectionChanged() override;
++  void OnNewTabButtonContextMenuWillShow();
++  void OnNewTabButtonContextMenuClosed();
+ 
+   // Organizer panel:
+   raw_ptr<views::View> organizer_panel_view_ = nullptr;
+@@ -237,6 +242,8 @@ class VerticalTabStripRegionView final
+   gfx::Insets interior_margin_;
+ 
+   raw_ptr<VerticalTabStripBottomContainer> bottom_button_container_ = nullptr;
++  raw_ptr<VerticalNewTabButton> new_tab_button_ = nullptr;
++  raw_ptr<views::View> tab_area_spacer_ = nullptr;
+   raw_ptr<views::View> gemini_button_ = nullptr;
+   raw_ptr<views::ResizeArea> resize_area_ = nullptr;
+   raw_ptr<ShadowFrameView> shadow_frame_ = nullptr;
+@@ -264,6 +271,7 @@ class VerticalTabStripRegionView final
+   tabs::VerticalTabStripState target_collapse_state_;
+ 
+   base::CallbackListSubscription collapsed_state_changed_subscription_;
++  base::CallbackListSubscription new_tab_button_pressed_subscription_;
+   base::RepeatingCallback<void(bool)>
+       update_state_controller_collapsed_callback_;
+ 
+@@ -276,6 +284,8 @@ class VerticalTabStripRegionView final
+   std::optional<base::TimeTicks> time_at_expand_on_hover_timer_start_;
+   int expand_on_hover_heuristic_samples_ = 0;
+ 
++  std::unique_ptr<ExpandOnHoverLock> new_tab_context_menu_hover_lock_;
++
+   // Given that both lock counters are non-zero, force_collapse_lock_count_ will
+   // always take precedence.
+   int force_collapse_lock_count_ = 0;
+diff --git a/chrome/browser/ui/views/tabs/vertical/BUILD.gn b/chrome/browser/ui/views/tabs/vertical/BUILD.gn
+index 9b20a1a..c173b81 100644
+--- a/chrome/browser/ui/views/tabs/vertical/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/vertical/BUILD.gn
+@@ -49,6 +49,7 @@ source_set("impl") {
+   ]
+ 
+   deps = [
++    "//chrome/browser/ui:arcium_spaces",
+     "//chrome/browser:primitives",
+     "//chrome/browser/glic",
+     "//chrome/browser/glic/browser_ui:glow",
+diff --git a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc
+index 039d5fc..4a45b47 100644
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc
+@@ -5,35 +5,39 @@
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h"
+ 
+ #include "base/functional/bind.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/helium/helium_space.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
++#include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+-#include "chrome/browser/ui/views/frame/browser_view.h"
+-#include "chrome/browser/ui/views/tabs/vertical/vertical_new_tab_button.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/views/controls/button/label_button.h"
+ #include "ui/views/view_class_properties.h"
+ 
+ VerticalTabStripBottomContainer::VerticalTabStripBottomContainer(
+     tabs::VerticalTabStripStateController* state_controller,
+-    actions::ActionItem*,
+-    BrowserWindowInterface* browser,
+-    base::RepeatingClosure record_new_tab_button_pressed)
+-    : browser_(browser) {
++    BrowserWindowInterface* browser)
++    : state_controller_(state_controller), browser_(browser) {
+   SetProperty(views::kElementIdentifierKey,
+               kVerticalTabStripBottomContainerElementId);
+ 
+-  auto new_tab_button = std::make_unique<VerticalNewTabButton>(browser_);
+-  new_tab_button->SetOnContextMenuWillShowCallback(base::BindRepeating(
+-      &VerticalTabStripBottomContainer::OnNewTabButtonContextMenuWillShow,
+-      base::Unretained(this)));
+-  new_tab_button->SetOnContextMenuClosedCallback(base::BindRepeating(
+-      &VerticalTabStripBottomContainer::OnNewTabButtonContextMenuClosed,
+-      base::Unretained(this)));
+-
+-  new_tab_button_pressed_subscription_ =
+-      new_tab_button->RegisterWillInvokeActionCallback(
+-          record_new_tab_button_pressed);
+-
+-  new_tab_button_ = AddChildView(std::move(new_tab_button));
++  spaces_list_ = AddChildView(std::make_unique<views::FlexLayoutView>());
++  spaces_list_->SetOrientation(views::LayoutOrientation::kVertical);
++  spaces_list_->SetCrossAxisAlignment(views::LayoutAlignment::kStretch);
++  spaces_list_->SetVisible(false);
++
++  spaces_disclosure_button_ = AddChildView(
++      std::make_unique<views::LabelButton>(
++          base::BindRepeating(
++              &VerticalTabStripBottomContainer::ToggleSpacesList,
++              base::Unretained(this)),
++          u"Spaces"));
++  spaces_disclosure_button_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  spaces_disclosure_button_->SetTooltipText(
++      u"Show Spaces. Each Space opens in its own window.");
+ 
+   OnCollapseStateChanged(state_controller->GetCollapseState());
+   collapsed_state_change_subscription_ =
+@@ -44,7 +48,6 @@ VerticalTabStripBottomContainer::VerticalTabStripBottomContainer(
+ 
+ VerticalTabStripBottomContainer::~VerticalTabStripBottomContainer() = default;
+ 
+-
+ bool VerticalTabStripBottomContainer::IsPositionInWindowCaption(
+     const gfx::Point& point) {
+   for (views::View* child : children()) {
+@@ -64,39 +67,77 @@ void VerticalTabStripBottomContainer::OnCollapseStateChanged(
+     tabs::VerticalTabStripCollapseState state) {
+   // Updating the styles immediately at start of the animation by including
+   // collapsing state.
+-  UpdateButtonStyles(state != tabs::VerticalTabStripCollapseState::kExpanded);
++  tab_strip_collapsed_ =
++      state != tabs::VerticalTabStripCollapseState::kExpanded;
++  UpdateButtonStyles(tab_strip_collapsed_);
+ }
+ 
+-void VerticalTabStripBottomContainer::OnNewTabButtonContextMenuWillShow() {
+-  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
+-  CHECK(browser_view);
+-  CHECK(browser_view->tab_strip_view());
+-  expand_on_hover_lock_ = browser_view->tab_strip_view()->GetExpandOnHoverLock(
+-      ExpandOnHoverLockType::kKeepCurrentState);
++void VerticalTabStripBottomContainer::ToggleSpacesList() {
++  if (tab_strip_collapsed_) {
++    state_controller_->RequestCollapse(false);
++    spaces_expanded_ = true;
++    RebuildSpacesList();
++    spaces_list_->SetVisible(true);
++    InvalidateLayout();
++    return;
++  }
++  spaces_expanded_ = !spaces_expanded_;
++  if (spaces_expanded_) {
++    RebuildSpacesList();
++  }
++  spaces_list_->SetVisible(spaces_expanded_);
++  spaces_disclosure_button_->SetText(spaces_expanded_ ? u"Hide Spaces"
++                                                      : u"Spaces");
++  InvalidateLayout();
+ }
+ 
+-void VerticalTabStripBottomContainer::OnNewTabButtonContextMenuClosed() {
+-  expand_on_hover_lock_.reset();
++void VerticalTabStripBottomContainer::RebuildSpacesList() {
++  spaces_list_->RemoveAllChildViews();
++  auto* service = helium::HeliumSpaceServiceFactory::GetForProfile(
++      browser_->GetProfile());
++  if (!service) {
++    return;
++  }
++  for (helium::HeliumSpace* space : service->GetSpaces()) {
++    auto row = std::make_unique<views::LabelButton>(
++        base::BindRepeating(&VerticalTabStripBottomContainer::ActivateSpace,
++                            base::Unretained(this), space->id()),
++        space->name());
++    row->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    row->SetTooltipText(u"Open this Space window");
++    spaces_list_->AddChildView(std::move(row));
++  }
+ }
+ 
+-void VerticalTabStripBottomContainer::UpdateButtonStyles(bool collapsed) {
+-  auto orientation = collapsed ? views::LayoutOrientation::kVertical
+-                               : views::LayoutOrientation::kHorizontal;
+-
+-  // Setting button's layout based on collapsed state
+-  SetOrientation(orientation);
+-  SetCrossAxisAlignment(collapsed ? views::LayoutAlignment::kStretch
+-                                  : views::LayoutAlignment::kStart);
++void VerticalTabStripBottomContainer::ActivateSpace(std::string space_id) {
++  auto* service = helium::HeliumSpaceServiceFactory::GetForProfile(
++      browser_->GetProfile());
++  if (!service) {
++    return;
++  }
++  if (helium::HeliumSpace* space = service->GetSpaceById(space_id)) {
++    service->SetActiveSpace(space_id);
++    space->ActivateOrCreatePrimaryWindow();
++  }
++}
+ 
+-  new_tab_button_->SetProperty(
+-      views::kFlexBehaviorKey,
+-      views::FlexSpecification(
+-          orientation,
+-          collapsed ? views::MinimumFlexSizeRule::kPreferred
+-                    : views::MinimumFlexSizeRule::kScaleToMinimum,
+-          collapsed ? views::MaximumFlexSizeRule::kPreferred
+-                    : views::MaximumFlexSizeRule::kUnbounded,
+-          false, views::MinimumFlexSizeRule::kPreferred));
++void VerticalTabStripBottomContainer::UpdateButtonStyles(bool collapsed) {
++  // This stack contains only the bottom-anchored Space selector. Tab content
++  // and the New Tab control remain together at the top of the sidebar.
++  SetOrientation(views::LayoutOrientation::kVertical);
++  SetCrossAxisAlignment(views::LayoutAlignment::kStretch);
++
++  if (spaces_disclosure_button_) {
++    spaces_disclosure_button_->SetVisible(true);
++    spaces_disclosure_button_->SetHorizontalAlignment(
++        collapsed ? gfx::ALIGN_CENTER : gfx::ALIGN_LEFT);
++    if (collapsed && spaces_expanded_) {
++      spaces_expanded_ = false;
++      spaces_list_->SetVisible(false);
++    }
++    spaces_disclosure_button_->SetText(
++        collapsed ? u"S" : (spaces_expanded_ ? u"Hide Spaces" : u"Spaces"));
++  }
+ }
+ 
+ BEGIN_METADATA(VerticalTabStripBottomContainer)
+diff --git a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h
+index fe76a1b..7d8a2bf 100644
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h
+@@ -5,33 +5,31 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TABS_VERTICAL_VERTICAL_TAB_STRIP_BOTTOM_CONTAINER_H_
+ #define CHROME_BROWSER_UI_VIEWS_TABS_VERTICAL_VERTICAL_TAB_STRIP_BOTTOM_CONTAINER_H_
+ 
++#include <string>
++
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+-#include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/layout/flex_layout_view.h"
+ 
+ class BrowserWindowInterface;
+-class ExpandOnHoverLock;
+-class VerticalNewTabButton;
+-
+-namespace actions {
+-class ActionItem;
+-}  // namespace actions
+ 
+ namespace tabs {
+ class VerticalTabStripStateController;
+ enum class VerticalTabStripCollapseState;
+ }  // namespace tabs
+ 
+-// Bottom container of the vertical tab strip which includes the new tab button.
++namespace views {
++class LabelButton;
++class View;
++}  // namespace views
++
++// Bottom-anchored Space selector for the vertical tab strip.
+ class VerticalTabStripBottomContainer : public views::FlexLayoutView {
+   METADATA_HEADER(VerticalTabStripBottomContainer, views::FlexLayoutView)
+  public:
+   VerticalTabStripBottomContainer(
+       tabs::VerticalTabStripStateController* state_controller,
+-      actions::ActionItem* root_action_item,
+-      BrowserWindowInterface* browser,
+-      base::RepeatingClosure record_new_tab_button_pressed);
++      BrowserWindowInterface* browser);
+   ~VerticalTabStripBottomContainer() override;
+ 
+   bool IsPositionInWindowCaption(const gfx::Point& point);
+@@ -39,17 +37,19 @@ class VerticalTabStripBottomContainer : public views::FlexLayoutView {
+   void OnCollapseStateChanged(tabs::VerticalTabStripCollapseState state);
+ 
+  private:
+-  void OnNewTabButtonContextMenuWillShow();
+-  void OnNewTabButtonContextMenuClosed();
++  void ToggleSpacesList();
++  void RebuildSpacesList();
++  void ActivateSpace(std::string space_id);
+ 
+   void UpdateButtonStyles(bool collapsed);
+ 
++  raw_ptr<tabs::VerticalTabStripStateController> state_controller_ = nullptr;
+   raw_ptr<BrowserWindowInterface> browser_ = nullptr;
+-  raw_ptr<VerticalNewTabButton> new_tab_button_ = nullptr;
++  raw_ptr<views::FlexLayoutView> spaces_list_ = nullptr;
++  raw_ptr<views::LabelButton> spaces_disclosure_button_ = nullptr;
++  bool spaces_expanded_ = false;
++  bool tab_strip_collapsed_ = false;
+   base::CallbackListSubscription collapsed_state_change_subscription_;
+-  base::CallbackListSubscription new_tab_button_pressed_subscription_;
+-
+-  std::unique_ptr<ExpandOnHoverLock> expand_on_hover_lock_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_TABS_VERTICAL_VERTICAL_TAB_STRIP_BOTTOM_CONTAINER_H_
+diff --git a/chrome/common/pref_names.h b/chrome/common/pref_names.h
+index 86da2d4..0d66d08 100644
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -978,6 +978,9 @@ inline constexpr char kPartitionPerHostZoomLevels[] =
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ inline constexpr char kPinnedTabs[] = "pinned_tabs";
++// Legacy single-Space identity retained for migration into helium.spaces.
++inline constexpr char kHeliumSpaceId[] = "helium.space.id";
++inline constexpr char kHeliumSpaceName[] = "helium.space.name";
+ 
+ // A boolean pref set to true if all windows share their pinned tabs, which are
+ // hibernated instead of closed. When false, each window has its own.

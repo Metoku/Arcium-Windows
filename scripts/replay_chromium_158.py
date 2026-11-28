@@ -11,11 +11,15 @@ from scripts.windows_port import ROOT, git, read_series
 
 ENGINE = "158.0.8127.88"
 HELIUM = "899843543084fa1511da1cfaae0e1b944daebaca"
+WINDOWS = "292ebd0ea2f2963ec5bcc9853cc9e60250b659db"
 ARCIUM = "ea530f4818599a12754b77daaea8e593feb0b443"
 
 
-def replay(helium, arcium, through):
-    for path, revision in ((helium, HELIUM), (arcium, ARCIUM)):
+def replay(helium, arcium, through, windows=None):
+    pins = [(helium, HELIUM), (arcium, ARCIUM)]
+    if windows is not None:
+        pins.append((windows, WINDOWS))
+    for path, revision in pins:
         if git("-C", path, "rev-parse", "HEAD") != revision or git("-C", path, "status", "--porcelain", "--untracked-files=no"):
             raise ValueError(f"Expected a clean checkout of {revision} at {path}")
     if (helium / "chromium_version.txt").read_text().strip() != ENGINE:
@@ -31,7 +35,12 @@ def replay(helium, arcium, through):
             break
     else:
         raise ValueError(f"Unknown Arcium feature patch: {through}")
-    series = upstream + personal
+    platform = []
+    if windows is not None:
+        if git("-C", windows, "rev-parse", "HEAD:helium-chromium") != HELIUM:
+            raise ValueError("The Windows checkout references a different Helium core")
+        platform = read_series(windows / "patches/series")
+    series = upstream + personal + platform
     targets, _ = discover_patch_paths(personal)
     _, created = discover_patch_paths(series)
     with tempfile.TemporaryDirectory(prefix="arcium-158-") as directory:
@@ -49,12 +58,18 @@ def replay(helium, arcium, through):
                 if result.returncode:
                     raise RuntimeError(f"{patch.name}:\n{result.stderr}")
     print(f"Replayed {len(personal)} Arcium patches through {through} on {ENGINE}")
+    if windows is not None:
+        platform_targets, _ = discover_patch_paths(platform)
+        print(f"Applied Helium Windows patch sections for "
+              f"{len(targets & platform_targets)} overlapping source files")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--helium", type=Path, required=True)
     parser.add_argument("--arcium", type=Path, required=True)
-    parser.add_argument("--through", default="arcium-peek.patch")
+    parser.add_argument("--windows", type=Path,
+                        help="Also check Helium Windows patches on the selected files")
+    parser.add_argument("--through", default="arcium-arc-import.patch")
     args = parser.parse_args()
-    replay(args.helium.resolve(), args.arcium.resolve(), args.through)
+    replay(args.helium.resolve(), args.arcium.resolve(), args.through, args.windows)

@@ -46,10 +46,16 @@ For a whole-browser comparison on Windows, use comparable builds on the same Chr
 
 ## Chromium 158 migration
 
-The separate patch set under `patches/chromium-158` targets Chromium 158.0.8127.88 with Helium core `899843543084fa1511da1cfaae0e1b944daebaca` and Arcium features from `ea530f4818599a12754b77daaea8e593feb0b443`. It contains the updated test build guards, temporary tabs and Peek. Run the check from the repository root against clean checkouts of those commits:
+The separate patch set under `patches/chromium-158` targets Chromium 158.0.8127.88. Helium for Windows commit `292ebd0ea2f2963ec5bcc9853cc9e60250b659db` pins Helium core `899843543084fa1511da1cfaae0e1b944daebaca`. The Arcium feature series comes from `ea530f4818599a12754b77daaea8e593feb0b443`.
+
+The first six Arcium patches replay through Spaces and Arc sidebar import. The importer calls Helium’s deferred-tab API for imported URLs. The browser test checks that a background tab imported from a nested folder still has navigation pending. It also checks that importing the snapshot twice preserves an unrelated tab and yields the same imported tab counts. Spaces session handling saves Helium pin metadata for pinned tabs and Arcium import identity for tabs carrying that identity.
+
+Run the source check against clean checkouts at the three pinned commits:
 
 ```sh
-python -m scripts.replay_chromium_158 --helium <helium-core> --arcium <arcium-core>
+python -m scripts.replay_chromium_158 --helium <helium-core> --arcium <arcium-core> --windows <helium-windows>
 ```
 
-To reproduce the next conflict, append `--through arcium-spaces.patch`. The 158 patch set is an engineering preview. The release pin is 156.0.8078.47. The complete shared and Windows series must be reconciled before a native 158 build can test Spaces, Pins, Peek, extensions and session restore together.
+This replays patch sections on files touched by the selected Arcium features, including any overlapping Helium Windows sections. Native compilation and the browser test are pending. Once the full Windows tree builds, run the `ArciumArcImportBrowserTest.ImportsNestedFoldersAsTabsWithoutPins` browser test before measuring resources saved by deferred loading.
+
+The next patch is `arcium-pins.patch`. Its old combined unpinned-tab layout file has been split into horizontal and vertical implementations in Chromium 158. The patch also overlaps Helium’s pin handling. The release pin remains 156.0.8078.47.
