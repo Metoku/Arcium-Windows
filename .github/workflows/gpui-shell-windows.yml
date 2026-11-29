@@ -1,0 +1,38 @@
+name: GPUI shell on Windows
+
+on:
+  push:
+    branches: [prototype/gpui-rune]
+    paths:
+      - native/shell/**
+      - .github/workflows/gpui-shell-windows.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: native/shell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate the Windows SDK shader compiler
+        shell: pwsh
+        run: |
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $fxc = Get-ChildItem "$sdk\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw 'Windows SDK x64 shader compiler (fxc.exe) is missing.' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - name: Test sidebar behavior with Rune
+        run: cargo +stable test --locked --no-default-features --lib
+      - name: Build the GPUI executable
+        run: cargo +stable build --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arcium-gpui-shell-windows-x64
+          path: native/shell/target/debug/arcium-shell.exe
+          if-no-files-found: error

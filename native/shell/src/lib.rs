@@ -1,0 +1,127 @@
+use rune::{Context, Source, Sources, Vm};
+use std::{error::Error, sync::Arc};
+
+pub struct SidebarPolicy(Vm);
+
+impl SidebarPolicy {
+    pub fn load() -> Result<Self, Box<dyn Error>> {
+        let context = Context::with_default_modules()?;
+        let mut sources = Sources::new();
+        sources.insert(Source::memory(include_str!("../sidebar.rn"))?)?;
+        let unit = rune::prepare(&mut sources).with_context(&context).build()?;
+        Ok(Self(Vm::new(Arc::new(context.runtime()?), Arc::new(unit))))
+    }
+
+    fn should_clear(&mut self, active: bool, pinned: bool) -> Result<bool, Box<dyn Error>> {
+        Ok(rune::from_value(
+            self.0.call(["should_clear"], (active, pinned))?,
+        )?)
+    }
+}
+
+pub struct Tab {
+    pub id: usize,
+    pub pinned: bool,
+}
+
+pub struct Space {
+    pub name: &'static str,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: usize,
+}
+
+impl Space {
+    pub fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            tabs: vec![Tab {
+                id: 1,
+                pinned: false,
+            }],
+            active: 1,
+            next_id: 2,
+        }
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    pub fn new_tab(&mut self) {
+        self.active = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id: self.active,
+            pinned: false,
+        });
+    }
+
+    pub fn select(&mut self, id: usize) {
+        if self.tabs.iter().any(|tab| tab.id == id) {
+            self.active = id;
+        }
+    }
+
+    pub fn toggle_pin(&mut self) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == self.active) {
+            tab.pinned = !tab.pinned;
+        }
+    }
+
+    pub fn clear(&mut self, policy: &mut SidebarPolicy) -> Result<usize, Box<dyn Error>> {
+        let mut remove = Vec::new();
+        for tab in &self.tabs {
+            let active = tab.id == self.active;
+            if policy.should_clear(active, tab.pinned)? && !active && !tab.pinned {
+                remove.push(tab.id);
+            }
+        }
+        // IDs increase in insertion order. Commit only after every script call succeeds.
+        self.tabs
+            .retain(|tab| remove.binary_search(&tab.id).is_err());
+        Ok(remove.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rune_rule_protects_active_and_pinned_tabs() {
+        let mut policy = SidebarPolicy::load().unwrap();
+        for active in [false, true] {
+            for pinned in [false, true] {
+                assert_eq!(
+                    policy.should_clear(active, pinned).unwrap(),
+                    !active && !pinned
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clear_keeps_selection_pins_and_the_other_space() {
+        let mut spaces = [Space::new("Personal"), Space::new("Work")];
+        spaces[1].new_tab();
+        let mut policy = SidebarPolicy::load().unwrap();
+        let space = &mut spaces[0];
+        space.toggle_pin();
+        space.new_tab();
+        space.new_tab();
+        space.select(2);
+        assert_eq!(space.clear(&mut policy).unwrap(), 1);
+        assert_eq!(space.clear(&mut policy).unwrap(), 0);
+        assert_eq!(space.active(), 2);
+        assert_eq!(
+            space.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(spaces[1].tabs().len(), 2);
+        assert_eq!(spaces[1].active(), 2);
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "arcium-shell"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest", "x11"], optional = true }
+rune = { version = "=0.14.1", default-features = false, features = ["std"] }
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui"]
+
+[[bin]]
+name = "arcium-shell"
+path = "src/main.rs"
+required-features = ["desktop"]

@@ -1,0 +1,4 @@
+// Clear removes ordinary background tabs in the current Space.
+pub fn should_clear(active, pinned) {
+    !active && !pinned
+}

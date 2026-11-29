@@ -1,0 +1,167 @@
+use arcium_shell::{SidebarPolicy, Space};
+use gpui::{
+    App, Application, Bounds, Context, Div, ElementId, SharedString, Stateful, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+};
+
+struct Shell {
+    spaces: [Space; 2],
+    selected: usize,
+    policy: SidebarPolicy,
+    status: String,
+}
+
+fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .child(label.into())
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(if selected { 0x354668 } else { 0x242a38 }))
+        .hover(|style| style.bg(rgb(0x354668)))
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = &self.spaces[self.selected];
+        let mut sidebar = div()
+            .w(px(244.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(rgb(0x191d29))
+            .child("Spaces");
+        for (i, item) in self.spaces.iter().enumerate() {
+            sidebar = sidebar.child(
+                button(("space", i), item.name, i == self.selected).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.selected = i;
+                        this.status.clear();
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        let mut rows = div()
+            .id("tabs")
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        for tab in space.tabs() {
+            let id = tab.id;
+            let title = if tab.pinned {
+                format!("Pinned · Tab {id}")
+            } else {
+                format!("Tab {id}")
+            };
+            rows = rows.child(button(("tab", id), title, id == space.active()).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.spaces[this.selected].select(id);
+                    this.status.clear();
+                    cx.notify();
+                }),
+            ));
+        }
+        let pinned = space
+            .tabs()
+            .iter()
+            .any(|t| t.id == space.active() && t.pinned);
+        sidebar = sidebar
+            .child("Tabs")
+            .child(rows)
+            .child(
+                button("new", "New Tab", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.spaces[this.selected].new_tab();
+                    this.status.clear();
+                    cx.notify();
+                })),
+            )
+            .child(
+                button("pin", if pinned { "Unpin tab" } else { "Pin tab" }, false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.spaces[this.selected].toggle_pin();
+                        this.status.clear();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                button("clear", "Clear background tabs", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.status = match this.spaces[this.selected].clear(&mut this.policy) {
+                            Ok(0) => "No background tabs to clear.".into(),
+                            Ok(1) => "Closed 1 background tab.".into(),
+                            Ok(n) => format!("Closed {n} background tabs."),
+                            Err(err) => format!("Clear failed: {err}"),
+                        };
+                        cx.notify();
+                    },
+                )),
+            );
+        div()
+            .size_full()
+            .flex()
+            .bg(rgb(0x10131a))
+            .text_color(rgb(0xe0e6ef))
+            .child(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_xl().child(format!(
+                        "{} · Tab {}",
+                        space.name,
+                        space.active()
+                    )))
+                    .child(self.status.clone()),
+            )
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let policy = SidebarPolicy::load()?;
+    Application::new().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Arcium · GPUI prototype".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|_| Shell {
+                    spaces: [Space::new("Personal"), Space::new("Work")],
+                    selected: 0,
+                    policy,
+                    status: String::new(),
+                })
+            },
+        )
+        .expect("could not open the Arcium prototype window");
+        cx.activate(true);
+    });
+    Ok(())
+}
