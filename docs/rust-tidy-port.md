@@ -1,5 +1,7 @@
 # Rust Tidy candidate
 
+The Windows interface uses Chromium Views, and Blink renders web pages. This branch has no GPUI integration.
+
 The Rust library plans groups when a user presses Tidy. Chromium still resolves each site, checks whether tabs belong to the active Space, protects persistent and split tabs, and rechecks tab identities before moving them. Recently active tabs now exit the optional cleanup scan before it asks Chromium for page state. Automatic cleanup defaults to Off.
 
 Rune defines the minimum group size in `tools/tidy-policy/tidy.rn`. The developer tool evaluates the rule and emits a Rust constant. The browser links the Rust library directly. Editing the rule requires regenerating the constant and rebuilding. In the repository root, run:
@@ -72,4 +74,6 @@ Local C++ checks used the migrated restore, codec and startup functions with sta
 
 The fourth checkpoint ports the tab collections and right-click menu. Native Helium pins retain Chromium's pin and unpin behavior. Eligible tabs can become Space Pins or Favorites. Moving or closing the last tab in a saved folder preserves the folder. The isolated C++ checks exercise nested folders, pinned-tab ordering and menu selection with substitutes for tab storage and browser services. The native `TabStripModelTest` cases in the patch still need a Chromium build.
 
-Use `--through arcium-pins-drag.patch` to stop after drag handling. Pass `--through arcium-pins.patch` to check the full Pins feature. That check combines the migrated sections with every remaining upstream section. It reports conflicts in 14 files, including the Space service, tab-strip views and GN build files. The Windows release still uses 156.0.8078.47.
+The fifth checkpoint connects the persistent sidebar rows, folder views, Pin tab codec and anchored navigation throttle to the Chromium 158 desktop build targets. It also updates the Space startup path to take a `BrowserWindowInterface`. The Space service unit test is registered only by the full feature replay, which supplies its source. Source replay and GN file parsing have passed. The Windows binary and native tests are pending.
+
+Use `--through arcium-pins-drag.patch` to stop after drag handling. Pass `--through arcium-pins.patch` to check the full Pins feature. That check combines the migrated sections with every remaining upstream section. It reports conflicts in 10 files, including the Space service, tab-strip views and an Android tab-model adapter. The Windows release still uses 156.0.8078.47.

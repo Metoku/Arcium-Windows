@@ -20,11 +20,12 @@ PINS_DRAG = "arcium-pins-drag.patch"
 PINS_STORAGE = "arcium-pins-storage.patch"
 PINS_SESSION = "arcium-pins-session.patch"
 PINS_COLLECTIONS = "arcium-pins-collections.patch"
-PINS_CHECKPOINTS = (PINS_DRAG, PINS_STORAGE, PINS_SESSION, PINS_COLLECTIONS)
+PINS_BUILD = "arcium-pins-build.patch"
+PINS_SPACE_TEST_BUILD = "arcium-pins-space-test-build.patch"
+PINS_CHECKPOINTS = (PINS_DRAG, PINS_STORAGE, PINS_SESSION, PINS_COLLECTIONS, PINS_BUILD)
 # The storage checkpoint wires the model into startup. The full Pins patch
-# still needs to port the rest of the service and browser build graph.
+# still needs to port the rest of the service.
 PINS_PARTLY_MIGRATED = {
-    "chrome/browser/ui/BUILD.gn",
     "chrome/browser/ui/helium/helium_space_service.cc",
 }
 OLD_LAYOUT = "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_layout.cc"
@@ -53,8 +54,10 @@ def feature_patches(arcium, through, work):
                 raise ValueError("Missing Pins vertical layout migration")
             remaining = touched - (covered - PINS_PARTLY_MIGRATED) - {OLD_LAYOUT}
             port = work / PINS
-            port.write_text(select_patch_sections(
-                original.read_text(encoding="utf-8"), remaining), encoding="utf-8")
+            residual = select_patch_sections(original.read_text(encoding="utf-8"), remaining)
+            # Register the Space service tests only when their upstream source is present.
+            registration = (ports / PINS_SPACE_TEST_BUILD).read_text(encoding="utf-8")
+            port.write_text(residual + registration, encoding="utf-8")
             personal.extend(checkpoints)
         personal.append(port if port.is_file() else original)
         if original.name == through:
@@ -116,6 +119,6 @@ if __name__ == "__main__":
     parser.add_argument("--arcium", type=Path, required=True)
     parser.add_argument("--windows", type=Path,
                         help="Also check Helium Windows patches on the selected files")
-    parser.add_argument("--through", default=PINS_COLLECTIONS)
+    parser.add_argument("--through", default=PINS_BUILD)
     args = parser.parse_args()
     replay(args.helium.resolve(), args.arcium.resolve(), args.through, args.windows)

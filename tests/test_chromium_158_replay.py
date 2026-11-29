@@ -27,7 +27,9 @@ class PinsReplayTest(unittest.TestCase):
             shared = "chrome/drag.cc"
             pending = "chrome/restore.cc"
             service = "chrome/browser/ui/helium/helium_space_service.cc"
-            original.write_text(change(shared, "obsolete drag") +
+            ui_build = "chrome/browser/ui/BUILD.gn"
+            original.write_text(change(ui_build, "obsolete build rules") +
+                                change(shared, "obsolete drag") +
                                 change(replay.OLD_LAYOUT, "obsolete layout") +
                                 change(pending, "upstream restore") +
                                 change(service, "full service"))
@@ -41,6 +43,10 @@ class PinsReplayTest(unittest.TestCase):
             session.write_text(change("chrome/session.cc", "ported session"))
             collections = ports / replay.PINS_COLLECTIONS
             collections.write_text(change("chrome/collections.cc", "ported collections"))
+            build = ports / replay.PINS_BUILD
+            build.write_text(change(ui_build, "ported build rules"))
+            registration = change(ui_build, "register Space service tests")
+            (ports / replay.PINS_SPACE_TEST_BUILD).write_text(registration)
             with patch.object(replay, "ROOT", root):
                 self.assertEqual(replay.feature_patches(upstream, replay.PINS_DRAG, root),
                                  [first, drag])
@@ -50,7 +56,9 @@ class PinsReplayTest(unittest.TestCase):
                                  [first, drag, model, session])
                 self.assertEqual(replay.feature_patches(upstream, replay.PINS_COLLECTIONS, root),
                                  [first, drag, model, session, collections])
+                self.assertEqual(replay.feature_patches(upstream, replay.PINS_BUILD, root),
+                                 [first, drag, model, session, collections, build])
                 *checkpoints, full = replay.feature_patches(upstream, replay.PINS, root)
-            self.assertEqual(checkpoints, [first, drag, model, session, collections])
+            self.assertEqual(checkpoints, [first, drag, model, session, collections, build])
             self.assertEqual(full.read_text(), change(pending, "upstream restore") +
-                             change(service, "full service"))
+                             change(service, "full service") + registration)

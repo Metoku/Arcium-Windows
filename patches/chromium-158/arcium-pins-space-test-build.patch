@@ -1,0 +1,15 @@
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -2175,10 +2175,12 @@
+       "browser_manager_service_factory_unittest.cc",
+       "browser_unittest.cc",
+       "browser_window_state_unittest.cc",
++      "helium/helium_space_service_unittest.cc",
+       "intent_picker_tab_helper_unittest.cc",
+       "managed_ui_for_supervised_user_unittest.cc",
+     ]
+     deps += [
++      ":arcium_spaces",
+       ":browser_manager_service",
+       ":browser_window_state",
+       ":intent_picker_tab_helper",
