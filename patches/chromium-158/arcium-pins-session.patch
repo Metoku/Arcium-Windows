@@ -1,0 +1,982 @@
+diff --git a/chrome/browser/sessions/session_service_base.cc b/chrome/browser/sessions/session_service_base.cc
+index 3e5fd7b..8f98114 100644
+--- a/chrome/browser/sessions/session_service_base.cc
++++ b/chrome/browser/sessions/session_service_base.cc
+@@ -32,6 +32,7 @@
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/arcium/tab_provenance.h"
+ #include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+@@ -692,6 +693,13 @@ void SessionServiceBase::BuildCommandsForTab(
+     extra_data = helium_pins::HeliumPinsTabController::GetSessionExtraData(tab);
+   }
+   arcium::TabProvenance::PopulateExtraData(tab, &extra_data);
++  if (auto* saved_tab = tabs::TabInterface::MaybeGetFromContents(tab)) {
++    helium::AddAnchoredPinnedTabExtraData(saved_tab, &extra_data);
++    if (auto* service = helium::HeliumSpaceServiceFactory::GetForProfileIfExists(
++            profile())) {
++      service->AddPersistentItemToSessionExtraData(saved_tab, &extra_data);
++    }
++  }
+   for (const auto& [key, value] : extra_data) {
+     command_storage_manager()->AppendRebuildCommand(
+         sessions::CreateAddTabExtraDataCommand(session_id, key, value));
+@@ -769,17 +777,6 @@ void SessionServiceBase::BuildCommandsForBrowser(
+         tab_strip->GetIndexOfWebContents(temporary_tab->source_contents());
+   }
+   int selected_session_index = 0;
+-  for (int model_index = 0; model_index < persisted_active_index;
+-       ++model_index) {
+-    if (!tabs::TemporaryTab::IsTemporary(
+-            tab_strip->GetWebContentsAt(model_index))) {
+-      ++selected_session_index;
+-    }
+-  }
+-  command_storage_manager()->AppendRebuildCommand(
+-      sessions::CreateSetSelectedTabInWindowCommand(
+-          browser->GetSessionID(), selected_session_index));
+-
+   // Set the visual data for each tab group.
+   if (tab_strip->SupportsTabGroups()) {
+     TabGroupModel* group_model = tab_strip->group_model();
+@@ -843,6 +840,10 @@ void SessionServiceBase::BuildCommandsForBrowser(
+   int model_index = 0;
+   int session_index = 0;
+   for (const tabs::TabInterface* tab_interface : *tab_strip) {
++    if (helium::IsPinTab(tab_interface)) {
++      ++model_index;
++      continue;
++    }
+     WebContents* tab = tab_interface->GetContents();
+     DCHECK(tab);
+     if (tabs::TemporaryTab::IsTemporary(tab)) {
+@@ -854,6 +855,9 @@ void SessionServiceBase::BuildCommandsForBrowser(
+     const std::optional<split_tabs::SplitTabId> split_id =
+         tab_strip->GetSplitForTab(model_index);
+ 
++    if (model_index == persisted_active_index) {
++      selected_session_index = session_index;
++    }
+     BuildCommandsForTab(browser->GetSessionID(), tab, session_index, group_id,
+                         split_id, tab_interface->IsPinned(),
+                         tab_to_available_range);
+@@ -861,6 +865,11 @@ void SessionServiceBase::BuildCommandsForBrowser(
+     ++model_index;
+     ++session_index;
+   }
++  if (session_index > 0) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateSetSelectedTabInWindowCommand(
++            browser->GetSessionID(), selected_session_index));
++  }
+ 
+   windows_to_track->insert(browser->GetSessionID());
+ }
+diff --git a/chrome/browser/ui/browser_live_tab_context.cc b/chrome/browser/ui/browser_live_tab_context.cc
+index 4d35aed..5413d06 100644
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/helium/helium_space_service.h"
+ #include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
+@@ -266,6 +267,11 @@ std::map<std::string, std::string> BrowserLiveTabContext::GetExtraDataForTab(
+   arcium::TabProvenance::PopulateExtraData(tab->GetContents(), &extra_data);
+   extra_data.merge(helium_pins::HeliumPinsTabController::GetSessionExtraData(
+       tab->GetContents()));
++  helium::AddAnchoredPinnedTabExtraData(tab, &extra_data);
++  if (auto* service = helium::HeliumSpaceServiceFactory::GetForProfileIfExists(
++          &profile_.get())) {
++    service->AddPersistentItemToSessionExtraData(tab, &extra_data);
++  }
+ 
+   return extra_data;
+ }
+diff --git a/chrome/browser/ui/browser_tabrestore.cc b/chrome/browser/ui/browser_tabrestore.cc
+index 3ec0005..e6c438a 100644
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -19,6 +19,9 @@
+ #include "chrome/browser/sessions/session_service_lookup.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/arcium/tab_provenance.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
++#include "chrome/browser/ui/helium/helium_space_service.h"
++#include "chrome/browser/ui/helium/helium_space_service_factory.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_activation_tracker.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+@@ -128,7 +131,7 @@ void LoadRestoredTabIfVisible(BrowserWindowInterface* browser,
+     return;
+   }
+ 
+-  DCHECK_EQ(browser->tab_strip_model()->GetActiveWebContents(), web_contents);
++  DCHECK_EQ(browser->GetTabStripModel()->GetActiveWebContents(), web_contents);
+   // A layout should already have been performed to determine the contents size.
+   // The contents size should not be empty, unless the browser size and restored
+   // size are also empty.
+@@ -154,7 +157,7 @@ WebContents* AddRestoredTabImpl(std::unique_ptr<WebContents> web_contents,
+                                 bool from_session_restore,
+                                 std::optional<bool> is_active_browser,
+                                 RestoredTabLoadPolicy load_policy) {
+-  TabStripModel* const tab_strip_model = browser->tab_strip_model();
++  TabStripModel* const tab_strip_model = browser->GetTabStripModel();
+ 
+   int add_types = select ? AddTabTypes::ADD_ACTIVE : AddTabTypes::ADD_NONE;
+   if (pin) {
+@@ -310,9 +313,30 @@ WebContents* AddRestoredTab(
+       last_active_time_ticks, last_active_time, session_storage_namespace,
+       user_agent_override, extra_data, initially_hidden, from_session_restore);
+ 
+-  return AddRestoredTabImpl(
+-      std::move(web_contents), browser, tab_index, group, select, pin,
+-      from_session_restore, is_active_browser, load_policy);
++  const auto key = extra_data.find(helium::kHeliumPersistentItemTabExtraDataKey);
++  const bool has_persistent_key =
++      key != extra_data.end() && !key->second.empty();
++  const bool use_space_pins = helium::IsHeliumFavoritesAndPinsEnabled();
++  WebContents* restored = AddRestoredTabImpl(
++      std::move(web_contents), browser, tab_index, group, select,
++      pin && !(use_space_pins && has_persistent_key), from_session_restore,
++      is_active_browser, load_policy);
++  auto weak_contents = restored->GetWeakPtr();
++  auto* tab = tabs::TabInterface::MaybeGetFromContents(restored);
++  helium::RestoreAnchoredPinnedTabExtraData(tab, extra_data);
++  if (weak_contents && use_space_pins && (has_persistent_key || pin)) {
++    tab = tabs::TabInterface::MaybeGetFromContents(weak_contents.get());
++    if (auto* service = helium::HeliumSpaceServiceFactory::GetForProfile(
++            browser->GetProfile())) {
++      if (has_persistent_key) {
++        service->RestorePersistentItemFromSession(tab, extra_data);
++      } else if (pin &&
++                 !helium_pins::HeliumPinsTabController::HasSavedPinId(extra_data)) {
++        service->RestoreLegacyFavoriteFromSession(tab);
++      }
++    }
++  }
++  return weak_contents.get();
+ }
+ 
+ WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+@@ -324,16 +348,15 @@ WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+   navigation.set_index(0);
+   navigation.set_virtual_url(url);
+   navigation.set_title(title);
+-  return AddRestoredTab(
+-      browser, base::span_from_ref(navigation), tab_index,
+-      /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
+-      /*group=*/std::nullopt, /*select=*/false, pin,
+-      /*last_active_time_ticks=*/base::TimeTicks(),
+-      /*last_active_time=*/base::Time(), /*storage_namespace=*/nullptr,
+-      /*user_agent_override=*/sessions::SerializedUserAgentOverride(),
+-      /*extra_data=*/{}, /*from_session_restore=*/false,
+-      /*is_active_browser=*/std::nullopt,
+-      RestoredTabLoadPolicy::kDeferUntilActivation);
++  auto contents = CreateRestoredTab(
++      browser, base::span_from_ref(navigation), /*selected_navigation=*/0,
++      /*extension_app_id=*/{}, base::TimeTicks(), base::Time(),
++      /*session_storage_namespace=*/nullptr, sessions::SerializedUserAgentOverride(),
++      /*extra_data=*/{}, /*initially_hidden=*/true, /*from_session_restore=*/false);
++  return AddRestoredTabImpl(
++      std::move(contents), browser, tab_index, /*group=*/std::nullopt,
++      /*select=*/false, pin, /*from_session_restore=*/false,
++      /*is_active_browser=*/std::nullopt, RestoredTabLoadPolicy::kDeferUntilActivation);
+ }
+ 
+ WebContents* ReplaceRestoredTab(
+@@ -353,7 +376,7 @@ WebContents* ReplaceRestoredTab(
+ 
+   // ReplaceWebContentsAt won't animate in the restoration, so manually do the
+   // equivalent of ReplaceWebContentsAt.
+-  TabStripModel* tab_strip = browser->tab_strip_model();
++  TabStripModel* tab_strip = browser->GetTabStripModel();
+   int insertion_index = tab_strip->active_index();
+   tab_strip->InsertWebContentsAt(
+       insertion_index + 1, std::move(web_contents),
+@@ -372,7 +395,21 @@ WebContents* ReplaceRestoredTab(
+ 
+   LoadRestoredTabIfVisible(browser, raw_web_contents);
+ 
+-  return raw_web_contents;
++  // Attaching a persistent item can move its tab. Complete replacement
++  // before applying sidebar metadata so the original index stays valid.
++  auto weak_contents = raw_web_contents->GetWeakPtr();
++  auto* tab = tabs::TabInterface::MaybeGetFromContents(raw_web_contents);
++  helium::RestoreAnchoredPinnedTabExtraData(tab, extra_data);
++  if (weak_contents && helium::IsHeliumFavoritesAndPinsEnabled() &&
++      extra_data.contains(helium::kHeliumPersistentItemTabExtraDataKey)) {
++    if (auto* service = helium::HeliumSpaceServiceFactory::GetForProfile(
++            browser->GetProfile())) {
++      service->RestorePersistentItemFromSession(
++          tabs::TabInterface::MaybeGetFromContents(weak_contents.get()), extra_data);
++    }
++  }
++
++  return weak_contents.get();
+ }
+ 
+ }  // namespace chrome
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl.cc b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+index 0234022..c37a5c4 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -37,11 +37,13 @@
+ #include "chrome/browser/ui/browser_tabrestore.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window.h"
++#include "chrome/browser/ui/arcium/tab_provenance.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/startup/infobar_utils.h"
+@@ -50,6 +52,7 @@
+ #include "chrome/browser/ui/startup/startup_tab.h"
+ #include "chrome/browser/ui/startup/startup_tab_provider.h"
+ #include "chrome/browser/ui/startup/startup_types.h"
++#include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
+ #include "chrome/browser/ui/tabs/shared_tab_group_version_upgrade_modal.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+@@ -64,6 +67,11 @@
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/custom_handlers/protocol_handler_registry.h"
+ #include "components/helium_services/pref_names.h"
++#include "components/tabs/public/folder_tab_collection.h"
++#include "components/tabs/public/pin_tab_collection.h"
++#include "components/tabs/public/tab_collection.h"
++#include "components/tabs/public/tab_interface.h"
++#include "components/tabs/public/tab_strip_collection.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/signin/public/base/signin_switches.h"
+ #include "components/tab_groups/tab_group_id.h"
+@@ -296,6 +304,13 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenURLsInBrowser(
+   return OpenTabsInBrowser(browser, process_startup, tabs, TabOverWrite::kNo);
+ }
+ 
++Browser* StartupBrowserCreatorImpl::OpenTabsInBrowserForSpace(
++    Browser* browser,
++    const StartupTabs& tabs) {
++  return OpenTabsInBrowser(browser, chrome::startup::IsProcessStartup::kNo,
++                           tabs, TabOverWrite::kNo)->GetBrowserForMigrationOnly();
++}
++
+ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+     BrowserWindowInterface* browser,
+     chrome::startup::IsProcessStartup process_startup,
+@@ -373,6 +388,28 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+   custom_handlers::ProtocolHandlerRegistry* registry =
+       ProtocolHandlerRegistryFactory::GetForBrowserContext(profile_);
+   for (auto& tab : tabs) {
++    if (tab.type == StartupTab::Type::kPinFolder) {
++      auto* strip = static_cast<tabs::TabStripCollection*>(
++          const_cast<tabs::TabCollection*>(
++              browser->GetTabStripModel()->Root()));
++      tabs::TabCollection* parent =
++          static_cast<tabs::TabCollection*>(strip->pin_collection());
++      tabs::FolderTabCollection* folder = nullptr;
++      for (const auto& segment : tab.helium_folder_path) {
++        folder = strip->FindOrCreateFolder(parent, segment.title,
++                                           segment.collapsed);
++        parent = static_cast<tabs::TabCollection*>(folder);
++      }
++      if (folder && !tab.arcium_provenance_source.empty() &&
++          !tab.arcium_provenance_collection_id.empty() &&
++          !tab.arcium_provenance_item_id.empty()) {
++        folder->SetProvenance(tab.arcium_provenance_source,
++                              tab.arcium_provenance_collection_id,
++                              tab.arcium_provenance_item_id);
++      }
++      continue;
++    }
++
+     // We skip URLs that we'd have to launch an external protocol handler for.
+     // This avoids us getting into an infinite loop asking ourselves to open
+     // a URL, should the handler be (incorrectly) configured to be us. Anyone
+@@ -434,13 +471,64 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+       continue;
+     }
+ 
++    auto restore_sidebar_metadata = [&](content::WebContents* contents) {
++      if (!contents) {
++        return;
++      }
++      auto* tab_interface = tabs::TabInterface::MaybeGetFromContents(contents);
++      if (tab_interface && tab_interface->IsPinned() &&
++          !tab.helium_native_pin_id.empty() &&
++          profile_->GetPrefs()->GetBoolean(prefs::kHeliumPersistentPins)) {
++        if (auto* controller =
++                helium_pins::HeliumPinsTabController::From(tab_interface)) {
++          controller->SetPin(tab.helium_native_pin_id, tab.url);
++        }
++      }
++      if (!tab.arcium_provenance_source.empty() &&
++          !tab.arcium_provenance_collection_id.empty() &&
++          !tab.arcium_provenance_item_id.empty()) {
++        arcium::TabProvenance::Set(
++            contents, tab.arcium_provenance_source,
++            tab.arcium_provenance_collection_id,
++            tab.arcium_provenance_item_id);
++      }
++      if (tab_interface &&
++          (tab.type == StartupTab::Type::kPin || tab.helium_has_home)) {
++        helium::RestoreAnchoredPinnedTabHome(
++            tab_interface, tab.url, tab.helium_home_title);
++        if (!tab_interface->IsPinned()) {
++          if (auto* strip = static_cast<tabs::TabStripCollection*>(
++                  const_cast<tabs::TabCollection*>(
++                      browser->GetTabStripModel()->Root()))) {
++            tabs::TabCollection* parent = static_cast<tabs::TabCollection*>(
++                strip->pin_collection());
++            for (const auto& segment : tab.helium_folder_path) {
++              parent = static_cast<tabs::TabCollection*>(strip->FindOrCreateFolder(
++                  parent, segment.title, segment.collapsed));
++            }
++            if (parent == static_cast<tabs::TabCollection*>(
++                              strip->pin_collection())) {
++              if (!strip->IsPinTab(tab_interface)) {
++                strip->MoveTabToPin(tab_interface);
++              }
++            } else {
++              strip->MoveTabToCollection(tab_interface, parent);
++            }
++          }
++        }
++      }
++    };
++
+     // Pinned tabs from the startup-tab provider do not pass through the session
+     // restore tab loader, so add background ones without loading them.
+-    if (!first_tab && tab.type == StartupTab::Type::kPinned) {
+-      chrome::AddDeferredTab(
+-          browser, tab.url, /*title=*/std::u16string(),
+-          browser->tab_strip_model()->IndexOfFirstNonPinnedTab(),
+-          /*pin=*/true);
++    const bool native_pin = tab.type == StartupTab::Type::kPinned;
++    if (!first_tab && (native_pin || tab.type == StartupTab::Type::kPin)) {
++      auto* model = browser->GetTabStripModel();
++      auto* contents = chrome::AddDeferredTab(
++          browser, tab.url, tab.helium_home_title,
++          native_pin ? model->IndexOfFirstNonPinnedTab() : model->count(),
++          native_pin);
++      restore_sidebar_metadata(contents);
+       continue;
+     }
+ 
+@@ -475,6 +563,7 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::OpenTabsInBrowser(
+ #endif  // BUILDFLAG(ENABLE_RLZ)
+ 
+     Navigate(&params);
++    restore_sidebar_metadata(params.navigated_or_inserted_contents);
+     first_tab = false;
+   }
+   if (!browser->GetTabStripModel()->GetActiveWebContents() &&
+@@ -660,10 +749,8 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+     whats_new::LogStartupType(whats_new::StartupType::kIneligible);
+   }
+ 
+-  // Only the New Tab Page or command line URLs may be shown in incognito mode.
+-  // A similar policy exists for crash recovery launches, to prevent getting the
+-  // user stuck in a crash loop.
+-  if (is_incognito_or_guest || is_post_crash_launch) {
++  // Incognito and guest launches never inherit persistent tabs.
++  if (is_incognito_or_guest) {
+     if (!tabs.empty()) {
+       return {std::move(tabs), launch_result};
+     }
+@@ -672,6 +759,19 @@ StartupBrowserCreatorImpl::DetermineStartupTabs(
+             launch_result};
+   }
+ 
++  if (is_post_crash_launch) {
++    // Keep recovered pins in the background even without a launch URL.
++    if (tabs.empty()) {
++      tabs.emplace_back(chrome::ChromeUINewTabURLAsGURL());
++    }
++    if (helium::IsHeliumFavoritesAndPinsEnabled()) {
++      AppendTabs(provider.GetPersistentTabsForCrashRecovery(*command_line_,
++                                                            profile_),
++                 &tabs);
++    }
++    return {std::move(tabs), launch_result};
++  }
++
+   // A trigger on a profile may indicate that we should show a tab which
+   // offers to reset the user's settings.  When this appears, it is first, and
+   // may be shown alongside command-line tabs.
+diff --git a/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc b/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc
+index d5e0f99..5cdf8f9 100644
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl_unittest.cc
+@@ -6,9 +6,13 @@
+ 
+ #include "base/command_line.h"
+ #include "base/strings/stringprintf.h"
++#include "base/test/scoped_command_line.h"
++#include "base/test/scoped_feature_list.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/prefs/session_startup_pref.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/startup/startup_tab_provider.h"
++#include "chrome/common/chrome_switches.h"
+ #include "chrome/common/chrome_version.h"
+ #include "chrome/common/url_constants.h"
+ #include "components/signin/public/base/signin_switches.h"
+@@ -65,6 +69,16 @@ class FakeStartupTabProvider : public StartupTabProvider {
+     return tabs;
+   }
+ 
++  StartupTabs GetPersistentTabsForCrashRecovery(
++      const base::CommandLine& command_line,
++      Profile* profile) const override {
++    StartupTabs tabs;
++    if (options_ & kPostCrashTabs) {
++      tabs.emplace_back(GURL("https://pinned"), StartupTab::Type::kPinned);
++    }
++    return tabs;
++  }
++
+   StartupTabs GetPreferencesTabs(const base::CommandLine& command_line_,
+                                  Profile* profile) const override {
+     StartupTabs tabs;
+@@ -147,6 +161,12 @@ class DuplicateFakeStartupTabProvider : public StartupTabProvider {
+     return tabs;
+   }
+ 
++  StartupTabs GetPersistentTabsForCrashRecovery(
++      const base::CommandLine& command_line,
++      Profile* profile) const override {
++    return StartupTabs();
++  }
++
+   StartupTabs GetPreferencesTabs(const base::CommandLine& command_line_,
+                                  Profile* profile) const override {
+     StartupTabs tabs;
+@@ -190,7 +210,13 @@ bool operator==(const StartupTab& actual_tab,
+ 
+ class StartupBrowserCreatorImplTest : public testing::Test {
+  public:
+-  StartupBrowserCreatorImplTest() = default;
++  void SetUp() override {
++    // Startup policy tests construct the creator without a first-run profile.
++    command_line_.GetProcessCommandLine()->AppendSwitch(switches::kNoFirstRun);
++  }
++
++ private:
++  base::test::ScopedCommandLine command_line_;
+ };
+ 
+ // "Standard" case: Tabs specified in onboarding, reset trigger, pinned tabs, or
+@@ -287,8 +313,8 @@ TEST_F(StartupBrowserCreatorImplTest, DetermineStartupTabs_Incognito) {
+   EXPECT_EQ(chrome::ChromeUINewTabURLAsGURL(), output.tabs[0].url);
+ }
+ 
+-// Also only show the New Tab Page after a crash, except if there is a
+-// problem application.
++// Preserve product-level Favorites and Pins after a crash while omitting
++// ordinary startup tabs.
+ TEST_F(StartupBrowserCreatorImplTest, DetermineStartupTabs_Crash) {
+   FakeStartupTabProvider provider(kOnboardingTabs | kDistributionFirstRunTabs |
+                                   kResetTriggerTabs | kPinnedTabs |
+@@ -305,10 +331,26 @@ TEST_F(StartupBrowserCreatorImplTest, DetermineStartupTabs_Crash) {
+       /*promotional_tabs_enabled=*/true, /*whats_new_enabled=*/true);
+   EXPECT_EQ(Creator::LaunchResult::kNormally, output.launch_result);
+ 
++  ASSERT_EQ(2U, output.tabs.size());
++  EXPECT_EQ(chrome::ChromeUINewTabURLAsGURL(), output.tabs[0].url);
++  EXPECT_EQ("pinned", output.tabs[1].url.host());
++}
++
++TEST_F(StartupBrowserCreatorImplTest,
++       DetermineStartupTabs_CrashWithoutFavoritesAndPins) {
++  base::test::ScopedFeatureList features;
++  features.InitAndDisableFeature(helium::kHeliumFavoritesAndPins);
++  FakeStartupTabProvider provider(kPinnedTabs | kPreferencesTabs);
++  base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
++  Creator impl(base::FilePath(), command_line,
++               chrome::startup::IsFirstRun::kYes);
++
++  auto output = impl.DetermineStartupTabs(
++      provider, chrome::startup::IsProcessStartup::kYes,
++      /*is_ephemeral_profile=*/false, /*is_post_crash_launch=*/true,
++      /*promotional_tabs_enabled=*/true, /*whats_new_enabled=*/true);
++
+   ASSERT_EQ(1U, output.tabs.size());
+-  // Check for the actual NTP URL, rather than the sentinel returned by the
+-  // fake, because the Provider is ignored entirely when short-circuited by
+-  // the post-crash logic.
+   EXPECT_EQ(chrome::ChromeUINewTabURLAsGURL(), output.tabs[0].url);
+ }
+ 
+@@ -339,7 +381,7 @@ TEST_F(StartupBrowserCreatorImplTest, DetermineStartupTabs_CommandLine) {
+   FakeStartupTabProvider provider(kOnboardingTabs | kDistributionFirstRunTabs |
+                                   kResetTriggerTabs | kPinnedTabs |
+                                   kPreferencesTabs | kNewTabPageTabs |
+-                                  kNewFeaturesTabs | kCommandLineTabs);
++                                  kNewFeaturesTabs | kCommandLineTabs | kPostCrashTabs);
+   base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
+   Creator impl(base::FilePath(), command_line,
+                chrome::startup::IsFirstRun::kYes);
+@@ -375,8 +417,9 @@ TEST_F(StartupBrowserCreatorImplTest, DetermineStartupTabs_CommandLine) {
+       /*promotional_tabs_enabled=*/true, /*whats_new_enabled=*/true);
+   EXPECT_EQ(LaunchResult::kWithGivenUrls, output.launch_result);
+ 
+-  ASSERT_EQ(1U, output.tabs.size());
++  ASSERT_EQ(2U, output.tabs.size());
+   EXPECT_EQ("cmd-line", output.tabs[0].url.host());
++  EXPECT_EQ("pinned", output.tabs[1].url.host());
+ }
+ 
+ // New Tab Page should appear alongside pinned tabs and the reset trigger, but
+diff --git a/chrome/browser/ui/startup/startup_tab.h b/chrome/browser/ui/startup/startup_tab.h
+index 494d358..7666bc1 100644
+--- a/chrome/browser/ui/startup/startup_tab.h
++++ b/chrome/browser/ui/startup/startup_tab.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_STARTUP_STARTUP_TAB_H_
+ #define CHROME_BROWSER_UI_STARTUP_STARTUP_TAB_H_
+ 
++#include <string>
+ #include <vector>
+ 
+ #include "url/gurl.h"
+@@ -15,6 +16,11 @@ struct StartupTab {
+     kNormal,
+     // The tab is pinned.
+     kPinned,
++    // Helium pin (not a Chromium favorite).
++    kPin,
++    // Non-tab marker used to restore an empty or ordered Helium Pin folder.
++    // It creates collection structure without materializing a WebContents.
++    kPinFolder,
+     // The url is from the LAST_AND_URLS startup pref.
+     kFromLastAndUrlsStartupPref,
+   };
+@@ -28,6 +34,28 @@ struct StartupTab {
+ 
+   Type type = Type::kNormal;
+ 
++  // Stable identity shared by copies of a native Helium pin across windows.
++  std::string helium_native_pin_id;
++
++  // Helium-only home metadata for anchored favorite/pin tabs.
++  bool helium_has_home = false;
++  std::u16string helium_home_title;
++
++  // When restoring a pin into nested folders, each segment is an
++  // ancestor folder title (outermost first) plus that folder's collapsed state.
++  struct FolderPathSegment {
++    std::u16string title;
++    bool collapsed = false;
++  };
++  std::vector<FolderPathSegment> helium_folder_path;
++
++  // Optional identity for externally owned tabs and Pin folders. Pin restore
++  // carries this through its own tree codec because Pin collections are not
++  // part of Chromium's normal tab-session topology.
++  std::string arcium_provenance_source;
++  std::string arcium_provenance_collection_id;
++  std::string arcium_provenance_item_id;
++
+   // True if this tab was launched from an untrusted external custom protocol
+   // (e.g., google-chrome://) that was stripped on startup.
+   bool is_untrusted_launch = false;
+diff --git a/chrome/browser/ui/startup/startup_tab_provider.cc b/chrome/browser/ui/startup/startup_tab_provider.cc
+index 5aba180..f4846eb 100644
+--- a/chrome/browser/ui/startup/startup_tab_provider.cc
++++ b/chrome/browser/ui/startup/startup_tab_provider.cc
+@@ -29,10 +29,12 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/startup/google_chrome_scheme_util.h"
+ #include "chrome/browser/ui/startup/startup_browser_creator.h"
+ #include "chrome/browser/ui/startup/startup_types.h"
+ #include "chrome/browser/ui/startup/url_util.h"
++#include "chrome/browser/ui/tabs/pin_tab_codec.h"
+ #include "chrome/browser/ui/tabs/pinned_tab_codec.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/webui/settings/reset_settings_handler.h"
+@@ -86,6 +88,18 @@ bool ProfileHasOtherTabbedBrowser(Profile* profile) {
+   return found;
+ }
+ 
++// Space-owned Favorites and Pins are projected into the sidebar on demand.
++StartupTabs ReadNativeStartupPins(Profile* profile) {
++  StartupTabs tabs = PinnedTabCodec::ReadPinnedTabs(profile);
++  const bool links_shared =
++      profile->GetPrefs()->GetBoolean(prefs::kHeliumPersistentPins);
++  std::erase_if(tabs, [links_shared](const StartupTab& tab) {
++    return tab.helium_native_pin_id.empty() &&
++           (links_shared || tab.type != StartupTab::Type::kPinned);
++  });
++  return tabs;
++}
++
+ bool IsWelcomePageUrl(const GURL& url) {
+   static constexpr std::string_view kChromeUIWelcomeHost = "welcome";
+ #if BUILDFLAG(IS_WIN)
+@@ -125,10 +139,27 @@ StartupTabs StartupTabProviderImpl::GetResetTriggerTabs(
+ StartupTabs StartupTabProviderImpl::GetPinnedTabs(
+     const base::CommandLine& command_line,
+     Profile* profile) const {
+-  return GetPinnedTabsForState(
+-      StartupBrowserCreator::GetSessionStartupPref(command_line, profile),
+-      PinnedTabCodec::ReadPinnedTabs(profile),
+-      ProfileHasOtherTabbedBrowser(profile));
++  const auto pref =
++      StartupBrowserCreator::GetSessionStartupPref(command_line, profile);
++  if (pref.ShouldRestoreLastSession() || ProfileHasOtherTabbedBrowser(profile)) {
++    return {};
++  }
++  if (helium::IsHeliumFavoritesAndPinsEnabled()) {
++    return ReadNativeStartupPins(profile);
++  }
++  StartupTabs tabs = PinnedTabCodec::ReadPinnedTabs(profile);
++  const StartupTabs persistent = PinTabCodec::ReadPins(profile);
++  tabs.insert(tabs.end(), persistent.begin(), persistent.end());
++  return tabs;
++}
++
++StartupTabs StartupTabProviderImpl::GetPersistentTabsForCrashRecovery(
++    const base::CommandLine&,
++    Profile* profile) const {
++  if (ProfileHasOtherTabbedBrowser(profile)) {
++    return {};
++  }
++  return ReadNativeStartupPins(profile);
+ }
+ 
+ StartupTabs StartupTabProviderImpl::GetPreferencesTabs(
+diff --git a/chrome/browser/ui/startup/startup_tab_provider.h b/chrome/browser/ui/startup/startup_tab_provider.h
+index 71f3481..e44bdf0 100644
+--- a/chrome/browser/ui/startup/startup_tab_provider.h
++++ b/chrome/browser/ui/startup/startup_tab_provider.h
+@@ -46,6 +46,11 @@ class StartupTabProvider {
+   virtual StartupTabs GetPinnedTabs(const base::CommandLine& command_line,
+                                     Profile* profile) const = 0;
+ 
++  // Returns persistent tabs that should remain available after a crash.
++  virtual StartupTabs GetPersistentTabsForCrashRecovery(
++      const base::CommandLine& command_line,
++      Profile* profile) const = 0;
++
+   // Returns tabs, if any, specified in the user's preferences as the default
+   // content for a new window.
+   virtual StartupTabs GetPreferencesTabs(const base::CommandLine& command_line,
+@@ -133,6 +138,9 @@ class StartupTabProviderImpl : public StartupTabProvider {
+   StartupTabs GetResetTriggerTabs(Profile* profile) const override;
+   StartupTabs GetPinnedTabs(const base::CommandLine& command_line,
+                             Profile* profile) const override;
++  StartupTabs GetPersistentTabsForCrashRecovery(
++      const base::CommandLine& command_line,
++      Profile* profile) const override;
+   StartupTabs GetPreferencesTabs(const base::CommandLine& command_line,
+                                  Profile* profile) const override;
+   StartupTabs GetNewTabPageTabs(const base::CommandLine& command_line,
+diff --git a/chrome/browser/ui/tabs/helium_pins_tab_controller.cc b/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
+index 21e44ef..e15b66c 100644
+--- a/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
++++ b/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
+@@ -99,11 +99,18 @@ HeliumPinsTabController* HeliumPinsTabController::From(
+   return tab ? Get(tab->GetUnownedUserDataHost()) : nullptr;
+ }
+ 
++// static
++bool HeliumPinsTabController::HasSavedPinId(
++    const std::map<std::string, std::string>& extra_data) {
++  const auto found = extra_data.find(kPinIdKey);
++  return found != extra_data.end() && !found->second.empty();
++}
++
+ // static
+ void HeliumPinsTabController::StashRestoredState(
+     content::WebContents* contents,
+     const std::map<std::string, std::string>& extra_data) {
+-  if (!FindValue(extra_data, kPinIdKey).empty()) {
++  if (HasSavedPinId(extra_data)) {
+     RestoredPinState::CreateForWebContents(contents, extra_data);
+   }
+ }
+diff --git a/chrome/browser/ui/tabs/helium_pins_tab_controller.h b/chrome/browser/ui/tabs/helium_pins_tab_controller.h
+index 7f68e02..c59144c 100644
+--- a/chrome/browser/ui/tabs/helium_pins_tab_controller.h
++++ b/chrome/browser/ui/tabs/helium_pins_tab_controller.h
+@@ -38,6 +38,9 @@ class HeliumPinsTabController : public content::WebContentsObserver {
+ 
+   static HeliumPinsTabController* From(tabs::TabInterface* tab);
+ 
++  static bool HasSavedPinId(
++      const std::map<std::string, std::string>& extra_data);
++
+   // Holds the pin state from a restored tab's extra_data until the tab's
+   // controller is created.
+   static void StashRestoredState(
+diff --git a/chrome/browser/ui/tabs/pinned_tab_codec.cc b/chrome/browser/ui/tabs/pinned_tab_codec.cc
+index 9171417..c387ca3 100644
+--- a/chrome/browser/ui/tabs/pinned_tab_codec.cc
++++ b/chrome/browser/ui/tabs/pinned_tab_codec.cc
+@@ -10,12 +10,14 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/strings/utf_string_conversions.h"
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
+@@ -25,17 +27,29 @@
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/web_contents.h"
+ 
+-using content::NavigationEntry;
+-
+ namespace {
+ 
+ // Key used in dictionaries for the url.
+ const char kURL[] = "url";
++const char kNativeId[] = "id";
++const char kHeliumHasHome[] = "helium_has_home";
++const char kHeliumHomeTitle[] = "helium_home_title";
+ 
+ // Returns a base::DictValue representing the supplied StartupTab.
+-base::DictValue EncodeTab(const GURL& url) {
++base::DictValue EncodeTab(const GURL& url,
++                          bool helium_has_home,
++                          const std::u16string& shortcut_title,
++                          const std::string& native_id) {
+   base::DictValue dict;
+   dict.Set(kURL, url.spec());
++  if (!native_id.empty()) {
++    dict.Set(kNativeId, native_id);
++  }
++  if (helium_has_home) {
++    dict.Set(kHeliumHasHome, true);
++    dict.Set(kHeliumHomeTitle,
++             base::UTF16ToUTF8(shortcut_title));
++  }
+   return dict;
+ }
+ 
+@@ -49,6 +63,11 @@ void EncodePinnedTabs(BrowserWindowInterface* browser,
+       break;
+     }
+ 
++    content::WebContents* web_contents = tab->GetContents();
++    if (!web_contents->GetController().GetLastCommittedEntry()) {
++      continue;
++    }
++
+     // Copies of a persistent pin in several windows are only reopened once.
+     const helium_pins::HeliumPinsTabController* const controller =
+         helium_pins::HeliumPinsTabController::From(tab);
+@@ -57,13 +76,13 @@ void EncodePinnedTabs(BrowserWindowInterface* browser,
+       continue;
+     }
+ 
+-    content::WebContents* web_contents = tab->GetContents();
+-    NavigationEntry* entry =
+-        web_contents->GetController().GetLastCommittedEntry();
+-    if (entry) {
+-      serialized_tabs.Append(
+-          EncodeTab(helium_pins::GetPinnableUrl(web_contents)));
+-    }
++    GURL url = helium_pins::GetPinnableUrl(web_contents);
++    GURL home;
++    std::u16string title;
++    const bool has_home = helium::GetAnchoredPinnedTabHome(tab, &home, &title);
++    serialized_tabs.Append(EncodeTab(
++        has_home ? home : url, has_home, title,
++        controller && controller->IsLinkedPin() ? controller->pin_id() : std::string()));
+   }
+ }
+ 
+@@ -71,9 +90,26 @@ void EncodePinnedTabs(BrowserWindowInterface* browser,
+ // on success.
+ std::optional<StartupTab> DecodeTab(const base::DictValue& value) {
+   const std::string* const url_string = value.FindString(kURL);
+-  return url_string ? std::make_optional(StartupTab(GURL(*url_string),
+-                                                    StartupTab::Type::kPinned))
+-                    : std::nullopt;
++  if (!url_string) {
++    return std::nullopt;
++  }
++
++  StartupTab tab(GURL(*url_string), StartupTab::Type::kPinned);
++  if (const auto* id = value.FindString(kNativeId)) {
++    tab.helium_native_pin_id = *id;
++  }
++  tab.helium_has_home =
++      value.FindBool(kHeliumHasHome).value_or(false);
++  if (tab.helium_has_home && tab.helium_native_pin_id.empty()) {
++    // Legacy pref entries may have stored persistent shortcuts in the pinned
++    // list; restore them as persistent, not native pins.
++    tab.type = StartupTab::Type::kPin;
++  }
++  if (const std::string* const title =
++          value.FindString(kHeliumHomeTitle)) {
++    tab.helium_home_title = base::UTF8ToUTF16(*title);
++  }
++  return tab;
+ }
+ 
+ }  // namespace
+@@ -105,6 +141,21 @@ void PinnedTabCodec::WritePinnedTabs(Profile* profile) {
+   prefs->SetList(prefs::kPinnedTabs, std::move(values));
+ }
+ 
++// static
++void PinnedTabCodec::WritePinnedTabs(Profile* profile,
++                                     BrowserWindowInterface* browser) {
++  PrefService* prefs = profile->GetPrefs();
++  if (!prefs || !browser || browser->GetProfile() != profile ||
++      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++    return;
++  }
++
++  base::ListValue values;
++  std::set<std::string> pin_ids;
++  EncodePinnedTabs(browser, values, pin_ids);
++  prefs->SetList(prefs::kPinnedTabs, std::move(values));
++}
++
+ // static
+ void PinnedTabCodec::WritePinnedTabs(Profile* profile,
+                                      const StartupTabs& tabs) {
+@@ -113,12 +164,7 @@ void PinnedTabCodec::WritePinnedTabs(Profile* profile,
+     return;
+   }
+ 
+-  ScopedListPrefUpdate update(prefs, prefs::kPinnedTabs);
+-  base::ListValue& values = update.Get();
+-  values.clear();
+-  for (const auto& tab : tabs) {
+-    values.Append(EncodeTab(tab.url));
+-  }
++  prefs->SetList(prefs::kPinnedTabs, EncodeTabs(tabs));
+ }
+ 
+ // static
+@@ -128,9 +174,24 @@ StartupTabs PinnedTabCodec::ReadPinnedTabs(Profile* profile) {
+     return {};
+   }
+ 
+-  StartupTabs results;
++  return DecodeTabs(prefs->GetList(prefs::kPinnedTabs));
++}
++
++// static
++base::ListValue PinnedTabCodec::EncodeTabs(const StartupTabs& tabs) {
++  base::ListValue values;
++  for (const auto& tab : tabs) {
++    values.Append(
++        EncodeTab(tab.url, tab.helium_has_home, tab.helium_home_title,
++                  tab.helium_native_pin_id));
++  }
++  return values;
++}
+ 
+-  for (const auto& serialized_tab : prefs->GetList(prefs::kPinnedTabs)) {
++// static
++StartupTabs PinnedTabCodec::DecodeTabs(const base::ListValue& values) {
++  StartupTabs results;
++  for (const auto& serialized_tab : values) {
+     if (!serialized_tab.is_dict()) {
+       continue;
+     }
+@@ -142,3 +203,15 @@ StartupTabs PinnedTabCodec::ReadPinnedTabs(Profile* profile) {
+ 
+   return results;
+ }
++
++// static
++StartupTabs PinnedTabCodec::CapturePinnedTabs(
++    BrowserWindowInterface* browser) {
++  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++    return {};
++  }
++  base::ListValue values;
++  std::set<std::string> pin_ids;
++  EncodePinnedTabs(browser, values, pin_ids);
++  return DecodeTabs(values);
++}
+diff --git a/chrome/browser/ui/tabs/pinned_tab_codec.h b/chrome/browser/ui/tabs/pinned_tab_codec.h
+index 4197f77..a0751d0 100644
+--- a/chrome/browser/ui/tabs/pinned_tab_codec.h
++++ b/chrome/browser/ui/tabs/pinned_tab_codec.h
+@@ -5,8 +5,10 @@
+ #ifndef CHROME_BROWSER_UI_TABS_PINNED_TAB_CODEC_H_
+ #define CHROME_BROWSER_UI_TABS_PINNED_TAB_CODEC_H_
+ 
++#include "base/values.h"
+ #include "chrome/browser/ui/startup/startup_tab.h"
+ 
++class BrowserWindowInterface;
+ class Profile;
+ 
+ namespace user_prefs {
+@@ -31,12 +33,20 @@ class PinnedTabCodec {
+   // Resets the preferences state.
+   static void WritePinnedTabs(Profile* profile);
+ 
++  // Resets the preferences state from one normal browser window.
++  static void WritePinnedTabs(Profile* profile,
++                              BrowserWindowInterface* browser);
++
+   // Sets the preferences state from the specified tab list.
+   static void WritePinnedTabs(Profile* profile, const StartupTabs& tabs);
+ 
+   // Reads and returns the set of pinned tabs to restore from preferences.
+   static StartupTabs ReadPinnedTabs(Profile* profile);
+ 
++  static base::ListValue EncodeTabs(const StartupTabs& tabs);
++  static StartupTabs DecodeTabs(const base::ListValue& values);
++  static StartupTabs CapturePinnedTabs(BrowserWindowInterface* browser);
++
+  private:
+   PinnedTabCodec();
+   ~PinnedTabCodec();
+diff --git a/chrome/browser/ui/tabs/pinned_tab_codec_browsertest.cc b/chrome/browser/ui/tabs/pinned_tab_codec_browsertest.cc
+index 77b8cfc..058e8c5 100644
+--- a/chrome/browser/ui/tabs/pinned_tab_codec_browsertest.cc
++++ b/chrome/browser/ui/tabs/pinned_tab_codec_browsertest.cc
+@@ -76,3 +76,21 @@ IN_PROC_BROWSER_TEST_F(PinnedTabCodecBrowserTest, PinnedAndNonPinned) {
+       PinnedTabCodec::ReadPinnedTabs(browser()->GetProfile()));
+   EXPECT_EQ("https://www.google.com/:pinned", result);
+ }
++
++IN_PROC_BROWSER_TEST_F(PinnedTabCodecBrowserTest, RestoresNativeAndAnchoredRows) {
++  const GURL url("https://example.test/");
++  StartupTab native(url, StartupTab::Type::kPinned);
++  native.helium_native_pin_id = "work-window";
++  StartupTab shortcut(url, StartupTab::Type::kPin);
++  shortcut.helium_has_home = true;
++  shortcut.helium_home_title = u"Work home";
++  const StartupTabs decoded =
++      PinnedTabCodec::DecodeTabs(PinnedTabCodec::EncodeTabs({native, shortcut}));
++  ASSERT_EQ(2u, decoded.size());
++  EXPECT_EQ(StartupTab::Type::kPinned, decoded[0].type);
++  EXPECT_FALSE(decoded[0].helium_has_home);
++  EXPECT_EQ(native.helium_native_pin_id, decoded[0].helium_native_pin_id);
++  EXPECT_EQ(StartupTab::Type::kPin, decoded[1].type);
++  EXPECT_EQ(shortcut.helium_home_title, decoded[1].helium_home_title);
++  EXPECT_EQ(url, decoded[1].url);
++}

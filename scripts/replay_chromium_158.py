@@ -18,7 +18,8 @@ ARCIUM = "ea530f4818599a12754b77daaea8e593feb0b443"
 PINS = "arcium-pins.patch"
 PINS_DRAG = "arcium-pins-drag.patch"
 PINS_STORAGE = "arcium-pins-storage.patch"
-PINS_CHECKPOINTS = (PINS_DRAG, PINS_STORAGE)
+PINS_SESSION = "arcium-pins-session.patch"
+PINS_CHECKPOINTS = (PINS_DRAG, PINS_STORAGE, PINS_SESSION)
 # The storage checkpoint wires the model into startup. The full Pins patch
 # still needs to port the rest of the service and browser build graph.
 PINS_PARTLY_MIGRATED = {
@@ -114,6 +115,6 @@ if __name__ == "__main__":
     parser.add_argument("--arcium", type=Path, required=True)
     parser.add_argument("--windows", type=Path,
                         help="Also check Helium Windows patches on the selected files")
-    parser.add_argument("--through", default=PINS_STORAGE)
+    parser.add_argument("--through", default=PINS_SESSION)
     args = parser.parse_args()
     replay(args.helium.resolve(), args.arcium.resolve(), args.through, args.windows)

@@ -37,12 +37,16 @@ class PinsReplayTest(unittest.TestCase):
             model = ports / replay.PINS_STORAGE
             model.write_text(change("chrome/model.cc", "ported model") +
                              change(service, "storage startup"))
+            session = ports / replay.PINS_SESSION
+            session.write_text(change("chrome/session.cc", "ported session"))
             with patch.object(replay, "ROOT", root):
                 self.assertEqual(replay.feature_patches(upstream, replay.PINS_DRAG, root),
                                  [first, drag])
                 self.assertEqual(replay.feature_patches(upstream, replay.PINS_STORAGE, root),
                                  [first, drag, model])
+                self.assertEqual(replay.feature_patches(upstream, replay.PINS_SESSION, root),
+                                 [first, drag, model, session])
                 *checkpoints, full = replay.feature_patches(upstream, replay.PINS, root)
-            self.assertEqual(checkpoints, [first, drag, model])
+            self.assertEqual(checkpoints, [first, drag, model, session])
             self.assertEqual(full.read_text(), change(pending, "upstream restore") +
                              change(service, "full service"))

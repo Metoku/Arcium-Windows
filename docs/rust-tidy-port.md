@@ -66,4 +66,8 @@ The default replay also checks Pin storage and Space startup. On startup the ser
 
 The standalone GN target `//chrome/browser/ui/helium:arcium_pin_model_tests` covers the Pin codec, lifecycle, and sidebar row projection. A Linux host harness ran 40 C++ tests with lightweight substitutes for Chromium’s value, URL, and string-conversion types. The site-navigation policy test requires Chromium’s site and URL implementations. A full Chromium-linked test run and persistence across a Windows restart are pending.
 
-Use `--through arcium-pins-drag.patch` to stop after drag handling. Pass `--through arcium-pins.patch` to check the full feature. That check combines the migrated sections with every remaining upstream section. At this checkpoint it reports conflicts in 21 files, including the Space service, tab-strip view and session restoration. The release pin remains 156.0.8078.47.
+The third Pins checkpoint covers session restore and startup. A native Helium pin retains its shared identity, while an Arcium Space Pin is matched by its saved item identity. Background pins and fresh Arc imports wait for activation before loading. After a crash, an existing launch URL or a New Tab stays in the foreground. Private windows do not inherit these pins.
+
+Local C++ checks used the migrated restore, codec and startup functions with stand-ins for browser services. They passed 10 restore and import scenarios, 7 snapshot checks and 12 startup and recovery checks. The Chromium tests for startup policy and the pinned-tab codec still need a native run.
+
+Use `--through arcium-pins-drag.patch` to stop after drag handling. Pass `--through arcium-pins.patch` to check the full Pins feature. That check combines the migrated sections with every remaining upstream section. It reports conflicts in 16 files, including the Space service, tab-strip views and GN build files. The Windows release still uses 156.0.8078.47.
