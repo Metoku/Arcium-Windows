@@ -1,0 +1,2657 @@
+diff --git a/chrome/browser/ui/helium/helium_persistent_item_model.cc b/chrome/browser/ui/helium/helium_persistent_item_model.cc
+new file mode 100644
+index 0000000..923f00e
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_persistent_item_model.cc
+@@ -0,0 +1,614 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_persistent_item_model.h"
++
++#include <cmath>
++#include <utility>
++
++#include "base/check.h"
++#include "base/strings/utf_string_conversions.h"
++#include "net/base/schemeful_site.h"
++
++namespace helium {
++namespace {
++
++base::Value EncodeNode(const PersistentNode& node) {
++  base::DictValue value;
++  if (const auto* link = std::get_if<PersistentLink>(&node.data)) {
++    value.Set("type", "link");
++    value.Set("id", link->id);
++    value.Set("title", base::UTF16ToUTF8(link->title));
++    value.Set("url", link->url.spec());
++    if (link->split) {
++      base::DictValue split;
++      split.Set("url", link->split->second_url.spec());
++      split.Set("title", base::UTF16ToUTF8(link->split->second_title));
++      split.Set("stacked", link->split->stacked);
++      split.Set("ratio", link->split->ratio);
++      split.Set("active_pane", link->split->active_pane);
++      value.Set("split", std::move(split));
++    }
++    return base::Value(std::move(value));
++  }
++  const auto& folder = std::get<PersistentFolder>(node.data);
++  base::ListValue children;
++  for (const PersistentNode& child : folder.children) {
++    children.Append(EncodeNode(child));
++  }
++  value.Set("type", "folder");
++  value.Set("id", folder.id);
++  value.Set("title", base::UTF16ToUTF8(folder.title));
++  value.Set("collapsed", folder.collapsed);
++  value.Set("children", std::move(children));
++  return base::Value(std::move(value));
++}
++
++std::optional<PersistentNode> DecodeNode(const base::Value& value,
++                                         bool allow_folders,
++                                         std::set<std::string>* ids) {
++  const base::DictValue* dict = value.GetIfDict();
++  const std::string* type = dict ? dict->FindString("type") : nullptr;
++  const std::string* id = dict ? dict->FindString("id") : nullptr;
++  const std::string* title = dict ? dict->FindString("title") : nullptr;
++  if (!dict || !type || !id || id->empty() || !title ||
++      !ids->insert(*id).second) {
++    return std::nullopt;
++  }
++  if (*type == "link") {
++    if (dict->size() != (dict->contains("split") ? 5u : 4u)) {
++      return std::nullopt;
++    }
++    const std::string* spec = dict->FindString("url");
++    GURL url(spec ? *spec : std::string());
++    if (!url.is_valid() || url.is_empty() || url.spec() == "about:blank") {
++      return std::nullopt;
++    }
++    std::optional<PersistentSplit> split;
++    if (dict->contains("split")) {
++      const base::DictValue* encoded = dict->FindDict("split");
++      if (!allow_folders || !encoded || encoded->size() != 5u) {
++        return std::nullopt;
++      }
++      const std::string* second = encoded->FindString("url");
++      const std::string* second_title = encoded->FindString("title");
++      const auto stacked = encoded->FindBool("stacked");
++      const auto ratio = encoded->FindDouble("ratio");
++      const auto active = encoded->FindInt("active_pane");
++      GURL second_url(second ? *second : std::string());
++      if (!url.SchemeIsHTTPOrHTTPS() || !second_url.SchemeIsHTTPOrHTTPS() ||
++          !second_title || !stacked || !ratio || !std::isfinite(*ratio) ||
++          *ratio <= 0 || *ratio >= 1 || !active || *active < 0 || *active > 1) {
++        return std::nullopt;
++      }
++      split = PersistentSplit{.second_url = std::move(second_url),
++                              .second_title = base::UTF8ToUTF16(*second_title),
++                              .stacked = *stacked,
++                              .ratio = *ratio,
++                              .active_pane = *active};
++    }
++    return PersistentNode{.data =
++                              PersistentLink{.id = *id,
++                                             .title = base::UTF8ToUTF16(*title),
++                                             .url = std::move(url),
++                                             .split = std::move(split)}};
++  }
++  if (*type != "folder" || !allow_folders || dict->size() != 5u) {
++    return std::nullopt;
++  }
++  std::optional<bool> collapsed = dict->FindBool("collapsed");
++  const base::ListValue* encoded = dict->FindList("children");
++  if (!collapsed || !encoded) {
++    return std::nullopt;
++  }
++  PersistentNodes children;
++  for (const base::Value& child_value : *encoded) {
++    auto child = DecodeNode(child_value, true, ids);
++    if (!child) {
++      return std::nullopt;
++    }
++    children.push_back(std::move(*child));
++  }
++  return PersistentNode{.data =
++                            PersistentFolder{.id = *id,
++                                             .title = base::UTF8ToUTF16(*title),
++                                             .collapsed = *collapsed,
++                                             .children = std::move(children)}};
++}
++
++template <typename Nodes>
++auto* FindLinkRecursive(Nodes& nodes, std::string_view id) {
++  for (auto& node : nodes) {
++    if (auto* link = std::get_if<PersistentLink>(&node.data)) {
++      if (link->id == id) {
++        return link;
++      }
++    } else if (auto* found = FindLinkRecursive(
++                   std::get<PersistentFolder>(node.data).children, id)) {
++      return found;
++    }
++  }
++  return static_cast<decltype(std::get_if<PersistentLink>(&nodes[0].data))>(
++      nullptr);
++}
++
++template <typename Nodes>
++auto* FindFolderRecursive(Nodes& nodes, std::string_view id) {
++  for (auto& node : nodes) {
++    auto* folder = std::get_if<PersistentFolder>(&node.data);
++    if (!folder) {
++      continue;
++    }
++    if (folder->id == id) {
++      return folder;
++    }
++    if (auto* found = FindFolderRecursive(folder->children, id)) {
++      return found;
++    }
++  }
++  return static_cast<decltype(std::get_if<PersistentFolder>(&nodes[0].data))>(
++      nullptr);
++}
++
++bool RemoveNodeRecursive(PersistentNodes& nodes, std::string_view id) {
++  for (auto it = nodes.begin(); it != nodes.end(); ++it) {
++    if (const auto* link = std::get_if<PersistentLink>(&it->data)) {
++      if (link->id == id) {
++        nodes.erase(it);
++        return true;
++      }
++      continue;
++    }
++    auto& folder = std::get<PersistentFolder>(it->data);
++    if (folder.id == id) {
++      nodes.erase(it);
++      return true;
++    }
++    if (RemoveNodeRecursive(folder.children, id)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::string_view NodeId(const PersistentNode& node) {
++  return std::visit(
++      [](const auto& value) -> std::string_view { return value.id; },
++      node.data);
++}
++
++struct NodePosition {
++  PersistentNodes* siblings;
++  size_t index;
++};
++
++std::optional<NodePosition> FindNodePosition(PersistentNodes& nodes,
++                                             std::string_view id) {
++  for (size_t index = 0; index < nodes.size(); ++index) {
++    if (NodeId(nodes[index]) == id) {
++      return NodePosition{&nodes, index};
++    }
++    if (auto* folder = std::get_if<PersistentFolder>(&nodes[index].data)) {
++      if (auto found = FindNodePosition(folder->children, id)) {
++        return found;
++      }
++    }
++  }
++  return std::nullopt;
++}
++
++bool NodeContains(const PersistentNode& node, std::string_view id) {
++  const auto* folder = std::get_if<PersistentFolder>(&node.data);
++  if (!folder) {
++    return false;
++  }
++  for (const PersistentNode& child : folder->children) {
++    if (NodeId(child) == id || NodeContains(child, id)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::optional<PersistentNode> TakeNodeRecursive(PersistentNodes& nodes,
++                                                std::string_view id) {
++  for (auto it = nodes.begin(); it != nodes.end(); ++it) {
++    if (NodeId(*it) == id) {
++      PersistentNode result = std::move(*it);
++      nodes.erase(it);
++      return result;
++    }
++    auto* folder = std::get_if<PersistentFolder>(&it->data);
++    if (folder) {
++      auto result = TakeNodeRecursive(folder->children, id);
++      if (result) {
++        return result;
++      }
++    }
++  }
++  return std::nullopt;
++}
++
++PersistentNodes* FindDestination(PersistentNodes& nodes,
++                                 std::string_view parent_id) {
++  if (parent_id.empty()) {
++    return &nodes;
++  }
++  PersistentFolder* folder = FindFolderRecursive(nodes, parent_id);
++  return folder ? &folder->children : nullptr;
++}
++
++std::optional<size_t> FindDirectIndex(const PersistentNodes& nodes,
++                                      std::string_view id) {
++  for (size_t index = 0; index < nodes.size(); ++index) {
++    if (NodeId(nodes[index]) == id) {
++      return index;
++    }
++  }
++  return std::nullopt;
++}
++
++}  // namespace
++
++PersistentItemCloseAction GetPersistentItemCloseAction(bool has_durable_record,
++                                                       bool is_away_from_home) {
++  if (has_durable_record) {
++    return PersistentItemCloseAction::kClose;
++  }
++  if (is_away_from_home) {
++    return PersistentItemCloseAction::kReturnHome;
++  }
++  return PersistentItemCloseAction::kKeepOpen;
++}
++
++PersistentLiveCollection LiveCollectionForKind(PersistentRecordKind kind) {
++  return kind == PersistentRecordKind::kFavorite
++             ? PersistentLiveCollection::kPinnedGrid
++             : PersistentLiveCollection::kPinList;
++}
++
++bool ShouldUseOptionalNavigationForAnchoredItem(
++    PersistentNavigationDisposition disposition,
++    bool is_link_transition,
++    bool is_anchored_live_item,
++    const GURL& home_url,
++    const GURL& target_url) {
++  if ((disposition != PersistentNavigationDisposition::kCurrentTab &&
++       disposition !=
++           PersistentNavigationDisposition::kPageRequestedNewTarget) ||
++      !is_link_transition || !is_anchored_live_item || !target_url.is_valid() ||
++      !home_url.is_valid()) {
++    return false;
++  }
++  // Navigating within the saved site's normal URL space belongs in the Pin.
++  // A cross-site ordinary click may use an installed optional handler.
++  return net::SchemefulSite(target_url) != net::SchemefulSite(home_url);
++}
++
++std::vector<PersistentGridChild> PackPersistentGridChildren(
++    const std::vector<PersistentGridSlot>& slots) {
++  std::vector<PersistentGridChild> children;
++  children.reserve(slots.size() * 2);
++  for (const PersistentGridSlot& slot : slots) {
++    children.push_back({.id = slot.id,
++                        .kind = slot.live
++                                    ? PersistentGridChildKind::kLiveTab
++                                    : PersistentGridChildKind::kHomeTile});
++  }
++  for (const PersistentGridSlot& slot : slots) {
++    if (slot.live) {
++      children.push_back(
++          {.id = slot.id, .kind = PersistentGridChildKind::kHomeTile});
++    }
++  }
++  return children;
++}
++
++base::ListValue PersistentItemCodec::Encode(const PersistentNodes& nodes) {
++  base::ListValue values;
++  for (const PersistentNode& node : nodes) {
++    values.Append(EncodeNode(node));
++  }
++  return values;
++}
++
++std::optional<PersistentNodes> PersistentItemCodec::Decode(
++    const base::ListValue& values,
++    bool allow_folders) {
++  PersistentNodes nodes;
++  std::set<std::string> ids;
++  for (const base::Value& value : values) {
++    auto node = DecodeNode(value, allow_folders, &ids);
++    if (!node) {
++      return std::nullopt;
++    }
++    nodes.push_back(std::move(*node));
++  }
++  return nodes;
++}
++
++std::optional<PersistentNodes> PersistentItemCodec::DecodeLegacySpacePins(
++    const base::ListValue& values,
++    std::string_view source_profile,
++    std::string_view space_id) {
++  auto normalized = values.Clone();
++  auto normalize = [&](auto& self, base::ListValue& items) -> bool {
++    for (auto& value : items) {
++      auto* dict = value.GetIfDict();
++      if (!dict || dict->contains("id")) {
++        return false;
++      }
++      const auto* source_id = dict->FindString("source_id");
++      const auto* type = dict->FindString("type");
++      if (!source_id || source_id->empty() || !type) {
++        return false;
++      }
++      std::string id = "arc:";
++      id.append(source_profile).append(":").append(space_id).append(":").append(*source_id);
++      if (*type == "folder") {
++        auto* children = dict->FindList("children");
++        if (!children || !self(self, *children)) {
++          return false;
++        }
++      } else if (*type == "tab" || *type == "link") {
++        dict->Set("type", "link");
++      } else {
++        return false;
++      }
++      dict->Remove("source_id");
++      dict->Set("id", std::move(id));
++    }
++    return true;
++  };
++  if (!normalize(normalize, normalized)) {
++    return std::nullopt;
++  }
++  return Decode(normalized, /*allow_folders=*/true);
++}
++
++const PersistentLink* PersistentItemCodec::FindLink(
++    const PersistentNodes& nodes,
++    std::string_view id) {
++  return FindLinkRecursive(nodes, id);
++}
++
++PersistentLink* PersistentItemCodec::FindLink(PersistentNodes& nodes,
++                                              std::string_view id) {
++  return FindLinkRecursive(nodes, id);
++}
++
++const PersistentFolder* PersistentItemCodec::FindFolder(
++    const PersistentNodes& nodes,
++    std::string_view id) {
++  return FindFolderRecursive(nodes, id);
++}
++
++PersistentFolder* PersistentItemCodec::FindFolder(PersistentNodes& nodes,
++                                                  std::string_view id) {
++  return FindFolderRecursive(nodes, id);
++}
++
++bool PersistentItemCodec::UpdateLinkHome(PersistentNodes& nodes,
++                                         std::string_view id,
++                                         GURL url,
++                                         std::u16string title) {
++  PersistentLink* link = FindLink(nodes, id);
++  if (!link || !url.is_valid() || url.is_empty() ||
++      url.spec() == "about:blank") {
++    return false;
++  }
++  link->url = std::move(url);
++  link->title = std::move(title);
++  return true;
++}
++
++bool PersistentItemCodec::RemoveNode(PersistentNodes& nodes,
++                                     std::string_view id) {
++  return RemoveNodeRecursive(nodes, id);
++}
++
++bool PersistentItemCodec::MoveNode(PersistentNodes& nodes,
++                                   std::string_view id,
++                                   std::string_view parent_id,
++                                   std::string_view before_id) {
++  if (id.empty() || id == parent_id || id == before_id) {
++    return false;
++  }
++  const auto source = FindNodePosition(nodes, id);
++  PersistentNodes* destination = FindDestination(nodes, parent_id);
++  if (!source || !destination) {
++    return false;
++  }
++  const PersistentNode& source_node = (*source->siblings)[source->index];
++  if (!parent_id.empty() && NodeContains(source_node, parent_id)) {
++    return false;
++  }
++  const std::optional<size_t> requested_index =
++      before_id.empty() ? std::optional<size_t>(destination->size())
++                        : FindDirectIndex(*destination, before_id);
++  if (!requested_index) {
++    return false;
++  }
++  size_t insertion_index = *requested_index;
++  if (source->siblings == destination && source->index < insertion_index) {
++    --insertion_index;
++  }
++  if (source->siblings == destination && source->index == insertion_index) {
++    return false;
++  }
++  const std::string destination_id(parent_id);
++  std::optional<PersistentNode> moved = TakeNodeRecursive(nodes, id);
++  CHECK(moved);
++  destination = FindDestination(nodes, destination_id);
++  CHECK(destination);
++  destination->insert(destination->begin() + insertion_index,
++                      std::move(*moved));
++  return true;
++}
++
++bool PersistentItemLifecycle::AddDormant(std::string id) {
++  return !id.empty() && entries_.try_emplace(std::move(id), Entry()).second;
++}
++
++bool PersistentItemLifecycle::Forget(std::string_view id) {
++  auto found = entries_.find(id);
++  if (found == entries_.end()) {
++    return false;
++  }
++  if (found->second.live_tab) {
++    items_by_live_tab_.erase(*found->second.live_tab);
++  }
++  entries_.erase(found);
++  return true;
++}
++
++bool PersistentItemLifecycle::Rekey(std::string_view old_id,
++                                    std::string new_id) {
++  if (new_id.empty() || entries_.contains(new_id)) {
++    return false;
++  }
++  const auto found = entries_.find(old_id);
++  if (found == entries_.end()) {
++    return false;
++  }
++  auto entry = entries_.extract(found);
++  if (entry.mapped().live_tab) {
++    auto live = items_by_live_tab_.find(*entry.mapped().live_tab);
++    if (live == items_by_live_tab_.end() || live->second != old_id) {
++      entries_.insert(std::move(entry));
++      return false;
++    }
++    live->second = new_id;
++  }
++  entry.key() = std::move(new_id);
++  entries_.insert(std::move(entry));
++  return true;
++}
++
++void PersistentItemLifecycle::RetainOnly(const std::set<std::string>& ids) {
++  for (auto it = entries_.begin(); it != entries_.end();) {
++    if (ids.contains(it->first)) {
++      ++it;
++      continue;
++    }
++    if (it->second.live_tab) {
++      items_by_live_tab_.erase(*it->second.live_tab);
++    }
++    it = entries_.erase(it);
++  }
++}
++
++PersistentItemLifecycle::ActivationDecision
++PersistentItemLifecycle::BeginActivation(std::string_view id) {
++  auto found = entries_.find(id);
++  if (found == entries_.end()) {
++    return {};
++  }
++  if (found->second.state == State::kDormant) {
++    found->second.state = State::kMaterializing;
++    return {.action = ActivationAction::kMaterialize};
++  }
++  if (found->second.state == State::kLive) {
++    return {.action = ActivationAction::kActivateExisting,
++            .live_tab = found->second.live_tab};
++  }
++  return {.action = ActivationAction::kWaitForTransition};
++}
++
++bool PersistentItemLifecycle::DidMaterialize(std::string_view id,
++                                             LiveTabToken token) {
++  auto found = entries_.find(id);
++  if (found == entries_.end() || found->second.state != State::kMaterializing ||
++      items_by_live_tab_.contains(token)) {
++    return false;
++  }
++  found->second = {.state = State::kLive, .live_tab = token};
++  items_by_live_tab_.emplace(token, found->first);
++  return true;
++}
++
++bool PersistentItemLifecycle::CancelMaterialization(std::string_view id) {
++  auto found = entries_.find(id);
++  if (found == entries_.end() || found->second.state != State::kMaterializing) {
++    return false;
++  }
++  found->second.state = State::kDormant;
++  return true;
++}
++
++bool PersistentItemLifecycle::RestoreLive(std::string_view id,
++                                          LiveTabToken token) {
++  auto found = entries_.find(id);
++  if (found == entries_.end() || found->second.state != State::kDormant ||
++      items_by_live_tab_.contains(token)) {
++    return false;
++  }
++  found->second = {.state = State::kLive, .live_tab = token};
++  items_by_live_tab_.emplace(token, found->first);
++  return true;
++}
++
++std::optional<std::string> PersistentItemLifecycle::BeginClose(
++    LiveTabToken token) {
++  auto reverse = items_by_live_tab_.find(token);
++  if (reverse == items_by_live_tab_.end()) {
++    return std::nullopt;
++  }
++  auto found = entries_.find(reverse->second);
++  if (found == entries_.end() || found->second.state != State::kLive) {
++    return std::nullopt;
++  }
++  found->second.state = State::kClosing;
++  return found->first;
++}
++
++bool PersistentItemLifecycle::CancelClose(LiveTabToken token) {
++  auto reverse = items_by_live_tab_.find(token);
++  if (reverse == items_by_live_tab_.end()) {
++    return false;
++  }
++  auto found = entries_.find(reverse->second);
++  if (found == entries_.end() || found->second.state != State::kClosing) {
++    return false;
++  }
++  found->second.state = State::kLive;
++  return true;
++}
++
++bool PersistentItemLifecycle::CompleteClose(LiveTabToken token) {
++  auto reverse = items_by_live_tab_.find(token);
++  if (reverse == items_by_live_tab_.end()) {
++    return false;
++  }
++  auto found = entries_.find(reverse->second);
++  if (found == entries_.end() || found->second.state != State::kClosing) {
++    return false;
++  }
++  found->second = {};
++  items_by_live_tab_.erase(reverse);
++  return true;
++}
++
++std::optional<PersistentItemLifecycle::State> PersistentItemLifecycle::GetState(
++    std::string_view id) const {
++  auto found = entries_.find(id);
++  return found == entries_.end() ? std::nullopt
++                                 : std::optional(found->second.state);
++}
++
++std::optional<PersistentItemLifecycle::LiveTabToken>
++PersistentItemLifecycle::GetLiveTab(std::string_view id) const {
++  auto found = entries_.find(id);
++  return found == entries_.end() ? std::nullopt : found->second.live_tab;
++}
++
++std::optional<std::string_view> PersistentItemLifecycle::GetItemForLiveTab(
++    LiveTabToken token) const {
++  auto found = items_by_live_tab_.find(token);
++  return found == items_by_live_tab_.end()
++             ? std::nullopt
++             : std::optional<std::string_view>(found->second);
++}
++
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_persistent_item_model.h b/chrome/browser/ui/helium/helium_persistent_item_model.h
+new file mode 100644
+index 0000000..a4ba3f3
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_persistent_item_model.h
+@@ -0,0 +1,187 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_PERSISTENT_ITEM_MODEL_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_PERSISTENT_ITEM_MODEL_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <variant>
++#include <vector>
++
++#include "base/values.h"
++#include "url/gurl.h"
++
++namespace helium {
++
++enum class PersistentRecordKind { kFavorite, kPin };
++
++// Live Favorites occupy the native PINNED grid. Live Pins occupy the PIN list.
++enum class PersistentLiveCollection { kPinnedGrid, kPinList };
++
++PersistentLiveCollection LiveCollectionForKind(PersistentRecordKind kind);
++
++// Closing an anchored tab has different product meaning depending on whether
++// a durable home row can represent the item after its live tab disappears.
++enum class PersistentItemCloseAction { kClose, kReturnHome, kKeepOpen };
++
++PersistentItemCloseAction GetPersistentItemCloseAction(bool has_durable_record,
++                                                       bool is_away_from_home);
++
++// Current-tab and plain page-authored link navigations may use an installed
++// optional handler. Explicit new-tab/window actions stay on Chromium's normal
++// navigation path.
++enum class PersistentNavigationDisposition {
++  kCurrentTab,
++  kPageRequestedNewTarget,
++  kExplicitNewTarget
++};
++
++bool ShouldUseOptionalNavigationForAnchoredItem(
++    PersistentNavigationDisposition disposition,
++    bool is_link_transition,
++    bool is_anchored_live_item,
++    const GURL& home_url,
++    const GURL& target_url);
++
++// Compact Favorite grid children: displayed slots stay in model order at the
++// front, then hidden home tiles for live replacements, also in model order.
++enum class PersistentGridChildKind { kLiveTab, kHomeTile };
++
++struct PersistentGridSlot {
++  std::string id;
++  bool live = false;
++  bool operator==(const PersistentGridSlot&) const = default;
++};
++
++struct PersistentGridChild {
++  std::string id;
++  PersistentGridChildKind kind = PersistentGridChildKind::kHomeTile;
++  bool operator==(const PersistentGridChild&) const = default;
++};
++
++std::vector<PersistentGridChild> PackPersistentGridChildren(
++    const std::vector<PersistentGridSlot>& slots);
++
++// A split remains one durable sidebar item. Pane identity is its ordered slot,
++// never its URL: two panes may intentionally show the same page.
++struct PersistentSplit {
++  GURL second_url;
++  std::u16string second_title;
++  bool stacked = false;
++  double ratio = 0.5;
++  int active_pane = 0;
++  bool operator==(const PersistentSplit&) const = default;
++};
++
++struct PersistentLink {
++  std::string id;
++  std::u16string title;
++  GURL url;
++  std::optional<PersistentSplit> split;
++  bool operator==(const PersistentLink&) const = default;
++};
++
++struct PersistentNode;
++
++struct PersistentFolder {
++  std::string id;
++  std::u16string title;
++  bool collapsed = false;
++  std::vector<PersistentNode> children;
++  bool operator==(const PersistentFolder&) const = default;
++};
++
++struct PersistentNode {
++  std::variant<PersistentLink, PersistentFolder> data;
++  bool operator==(const PersistentNode&) const = default;
++};
++
++using PersistentNodes = std::vector<PersistentNode>;
++
++class PersistentItemCodec {
++ public:
++  static base::ListValue Encode(const PersistentNodes& nodes);
++  static std::optional<PersistentNodes> Decode(const base::ListValue& values,
++                                               bool allow_folders);
++  // Reads the source_id records written by the original Arc importer.
++  static std::optional<PersistentNodes> DecodeLegacySpacePins(
++      const base::ListValue& values,
++      std::string_view source_profile,
++      std::string_view space_id);
++  static const PersistentLink* FindLink(const PersistentNodes& nodes,
++                                        std::string_view id);
++  static PersistentLink* FindLink(PersistentNodes& nodes, std::string_view id);
++  static const PersistentFolder* FindFolder(const PersistentNodes& nodes,
++                                            std::string_view id);
++  static PersistentFolder* FindFolder(PersistentNodes& nodes,
++                                      std::string_view id);
++  static bool UpdateLinkHome(PersistentNodes& nodes,
++                             std::string_view id,
++                             GURL url,
++                             std::u16string title);
++  static bool RemoveNode(PersistentNodes& nodes, std::string_view id);
++  // Moves a link or folder to a tree position. An empty parent is the root;
++  // an empty before-id appends to that parent. Folder cycles and before-ids
++  // outside the selected parent are rejected.
++  static bool MoveNode(PersistentNodes& nodes,
++                       std::string_view id,
++                       std::string_view parent_id,
++                       std::string_view before_id);
++};
++
++// Pure lifecycle state. Opaque tokens keep durable records independent from
++// TabInterface and WebContents lifetime.
++class PersistentItemLifecycle {
++ public:
++  using LiveTabToken = uint64_t;
++  enum class State { kDormant, kMaterializing, kLive, kClosing };
++  enum class ActivationAction {
++    kUnknownItem,
++    kMaterialize,
++    kActivateExisting,
++    kWaitForTransition
++  };
++  struct ActivationDecision {
++    ActivationAction action = ActivationAction::kUnknownItem;
++    std::optional<LiveTabToken> live_tab;
++    bool operator==(const ActivationDecision&) const = default;
++  };
++
++  bool AddDormant(std::string id);
++  bool Forget(std::string_view id);
++  // Replaces one durable identity without changing its lifecycle state or
++  // live-tab token. The destination must not already exist.
++  bool Rekey(std::string_view old_id, std::string new_id);
++  void RetainOnly(const std::set<std::string>& ids);
++  ActivationDecision BeginActivation(std::string_view id);
++  bool DidMaterialize(std::string_view id, LiveTabToken live_tab);
++  bool CancelMaterialization(std::string_view id);
++  bool RestoreLive(std::string_view id, LiveTabToken live_tab);
++  std::optional<std::string> BeginClose(LiveTabToken live_tab);
++  // A requested close can be vetoed by before-unload. Preserve the live-tab
++  // association while returning that in-flight close to its live state.
++  bool CancelClose(LiveTabToken live_tab);
++  bool CompleteClose(LiveTabToken live_tab);
++  std::optional<State> GetState(std::string_view id) const;
++  std::optional<LiveTabToken> GetLiveTab(std::string_view id) const;
++  std::optional<std::string_view> GetItemForLiveTab(
++      LiveTabToken live_tab) const;
++
++ private:
++  struct Entry {
++    State state = State::kDormant;
++    std::optional<LiveTabToken> live_tab;
++  };
++  std::map<std::string, Entry, std::less<>> entries_;
++  std::map<LiveTabToken, std::string> items_by_live_tab_;
++};
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_PERSISTENT_ITEM_MODEL_H_
+diff --git a/chrome/browser/ui/helium/helium_persistent_item_model_unittest.cc b/chrome/browser/ui/helium/helium_persistent_item_model_unittest.cc
+new file mode 100644
+index 0000000..3662da0
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_persistent_item_model_unittest.cc
+@@ -0,0 +1,411 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_persistent_item_model.h"
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace helium {
++namespace {
++
++PersistentNode Link(std::string id, std::string url) {
++  return {.data = PersistentLink{
++              .id = std::move(id), .title = u"Link", .url = GURL(url)}};
++}
++
++PersistentNodes Tree() {
++  return {Link("top", "https://top.test/"),
++          {.data = PersistentFolder{
++               .id = "outer",
++               .title = u"Outer",
++               .collapsed = true,
++               .children = {Link("nested", "https://nested.test/"),
++                            {.data = PersistentFolder{.id = "empty",
++                                                      .title = u"Empty"}}}}}};
++}
++
++TEST(PersistentItemClosePolicyTest, DurableItemAlwaysClosesToDormant) {
++  EXPECT_EQ(PersistentItemCloseAction::kClose,
++            GetPersistentItemCloseAction(/*has_durable_record=*/true,
++                                         /*is_away_from_home=*/true));
++  EXPECT_EQ(PersistentItemCloseAction::kClose,
++            GetPersistentItemCloseAction(/*has_durable_record=*/true,
++                                         /*is_away_from_home=*/false));
++}
++
++TEST(PersistentItemClosePolicyTest, LegacyAnchorStaysLiveAtHome) {
++  EXPECT_EQ(PersistentItemCloseAction::kReturnHome,
++            GetPersistentItemCloseAction(/*has_durable_record=*/false,
++                                         /*is_away_from_home=*/true));
++  EXPECT_EQ(PersistentItemCloseAction::kKeepOpen,
++            GetPersistentItemCloseAction(/*has_durable_record=*/false,
++                                         /*is_away_from_home=*/false));
++}
++
++TEST(PersistentItemCodecTest, ExactRoundTripPreservesTreeStateAndOrder) {
++  PersistentNodes original = Tree();
++  auto decoded =
++      PersistentItemCodec::Decode(PersistentItemCodec::Encode(original), true);
++  ASSERT_TRUE(decoded);
++  EXPECT_EQ(original, *decoded);
++  const PersistentFolder* outer =
++      PersistentItemCodec::FindFolder(*decoded, "outer");
++  ASSERT_TRUE(outer);
++  EXPECT_TRUE(outer->collapsed);
++  EXPECT_EQ(2u, outer->children.size());
++  EXPECT_TRUE(PersistentItemCodec::FindFolder(*decoded, "empty"));
++}
++
++TEST(PersistentItemCodecTest, RejectsFoldersDuplicatesAndBlankHomes) {
++  EXPECT_FALSE(
++      PersistentItemCodec::Decode(PersistentItemCodec::Encode(Tree()), false));
++  PersistentNodes duplicates = {Link("same", "https://one.test/"),
++                                Link("same", "https://two.test/")};
++  EXPECT_FALSE(PersistentItemCodec::Decode(
++      PersistentItemCodec::Encode(duplicates), true));
++  EXPECT_FALSE(PersistentItemCodec::Decode(
++      PersistentItemCodec::Encode({Link("blank", "about:blank")}), false));
++}
++
++TEST(PersistentItemCodecTest, SplitRoundTripPreservesDuplicatePaneHomes) {
++  PersistentLink split{
++      .id = "split",
++      .title = u"Left",
++      .url = GURL("https://same.test/"),
++      .split = PersistentSplit{.second_url = GURL("https://same.test/"),
++                               .second_title = u"Right",
++                               .stacked = true,
++                               .ratio = 0.37,
++                               .active_pane = 1}};
++  PersistentNodes original{
++      {.data = PersistentFolder{
++           .id = "folder", .title = u"Folder", .children = {{.data = split}}}}};
++  auto decoded =
++      PersistentItemCodec::Decode(PersistentItemCodec::Encode(original), true);
++  ASSERT_TRUE(decoded);
++  EXPECT_EQ(original, *decoded);
++  auto* restored = PersistentItemCodec::FindLink(*decoded, "split");
++  ASSERT_TRUE(restored);
++  ASSERT_TRUE(restored->split);
++  EXPECT_EQ(restored->url, restored->split->second_url);
++  EXPECT_NE(restored->title, restored->split->second_title);
++  EXPECT_FALSE(PersistentItemCodec::Decode(
++      PersistentItemCodec::Encode({{.data = split}}), false));
++}
++
++TEST(PersistentItemCodecTest, RejectsMalformedSplitState) {
++  const PersistentLink split{
++      .id = "split",
++      .title = u"Left",
++      .url = GURL("https://left.test/"),
++      .split = PersistentSplit{.second_url = GURL("https://right.test/")}};
++  const auto encoded = PersistentItemCodec::Encode({{.data = split}});
++  for (double ratio : {-0.1, 0.0, 1.0, 1.1}) {
++    auto invalid = encoded.Clone();
++    invalid[0].GetDict().FindDict("split")->Set("ratio", ratio);
++    EXPECT_FALSE(PersistentItemCodec::Decode(invalid, true)) << ratio;
++  }
++  for (int active : {-1, 2}) {
++    auto invalid = encoded.Clone();
++    invalid[0].GetDict().FindDict("split")->Set("active_pane", active);
++    EXPECT_FALSE(PersistentItemCodec::Decode(invalid, true));
++  }
++  auto invalid = encoded.Clone();
++  invalid[0].GetDict().FindDict("split")->Set("url", "about:blank");
++  EXPECT_FALSE(PersistentItemCodec::Decode(invalid, true));
++}
++
++TEST(PersistentItemLifecycleTest, CloseReturnsLiveItemToDormantForReopen) {
++  PersistentItemLifecycle lifecycle;
++  ASSERT_TRUE(lifecycle.AddDormant("pin"));
++  EXPECT_EQ(PersistentItemLifecycle::ActivationAction::kMaterialize,
++            lifecycle.BeginActivation("pin").action);
++  ASSERT_TRUE(lifecycle.DidMaterialize("pin", 41));
++  EXPECT_EQ(41u, lifecycle.BeginActivation("pin").live_tab);
++  ASSERT_EQ(std::optional<std::string>("pin"), lifecycle.BeginClose(41));
++  EXPECT_EQ(PersistentItemLifecycle::State::kClosing,
++            lifecycle.GetState("pin"));
++  ASSERT_TRUE(lifecycle.CompleteClose(41));
++  EXPECT_EQ(PersistentItemLifecycle::State::kDormant,
++            lifecycle.GetState("pin"));
++  EXPECT_EQ(PersistentItemLifecycle::ActivationAction::kMaterialize,
++            lifecycle.BeginActivation("pin").action);
++}
++
++TEST(PersistentItemLifecycleTest, CancelledCloseReturnsToSameLiveInstance) {
++  PersistentItemLifecycle lifecycle;
++  ASSERT_TRUE(lifecycle.AddDormant("pin"));
++  ASSERT_EQ(PersistentItemLifecycle::ActivationAction::kMaterialize,
++            lifecycle.BeginActivation("pin").action);
++  ASSERT_TRUE(lifecycle.DidMaterialize("pin", 41));
++
++  ASSERT_EQ(std::optional<std::string>("pin"), lifecycle.BeginClose(41));
++  ASSERT_TRUE(lifecycle.CancelClose(41));
++  EXPECT_EQ(PersistentItemLifecycle::State::kLive, lifecycle.GetState("pin"));
++  EXPECT_EQ(std::optional<uint64_t>(41), lifecycle.GetLiveTab("pin"));
++  EXPECT_EQ(std::optional<std::string_view>("pin"),
++            lifecycle.GetItemForLiveTab(41));
++  EXPECT_EQ(PersistentItemLifecycle::ActivationAction::kActivateExisting,
++            lifecycle.BeginActivation("pin").action);
++
++  // A later confirmed close begins a fresh transition and can complete.
++  ASSERT_EQ(std::optional<std::string>("pin"), lifecycle.BeginClose(41));
++  ASSERT_TRUE(lifecycle.CompleteClose(41));
++  EXPECT_EQ(PersistentItemLifecycle::State::kDormant,
++            lifecycle.GetState("pin"));
++}
++
++TEST(PersistentItemLifecycleTest, CancelCloseRejectsOtherStatesAndTokens) {
++  PersistentItemLifecycle lifecycle;
++  ASSERT_TRUE(lifecycle.AddDormant("pin"));
++  EXPECT_FALSE(lifecycle.CancelClose(41));
++  lifecycle.BeginActivation("pin");
++  ASSERT_TRUE(lifecycle.DidMaterialize("pin", 41));
++  EXPECT_FALSE(lifecycle.CancelClose(41));
++  EXPECT_FALSE(lifecycle.CancelClose(99));
++  ASSERT_TRUE(lifecycle.BeginClose(41));
++  ASSERT_TRUE(lifecycle.CompleteClose(41));
++  EXPECT_FALSE(lifecycle.CancelClose(41));
++}
++
++TEST(PersistentItemLifecycleTest, RejectsDuplicateAndOutOfOrderTransitions) {
++  PersistentItemLifecycle lifecycle;
++  ASSERT_TRUE(lifecycle.AddDormant("first"));
++  ASSERT_TRUE(lifecycle.AddDormant("second"));
++  EXPECT_FALSE(lifecycle.DidMaterialize("first", 1));
++  lifecycle.BeginActivation("first");
++  ASSERT_TRUE(lifecycle.DidMaterialize("first", 1));
++  lifecycle.BeginActivation("second");
++  EXPECT_FALSE(lifecycle.DidMaterialize("second", 1));
++  EXPECT_EQ(PersistentItemLifecycle::ActivationAction::kWaitForTransition,
++            lifecycle.BeginActivation("second").action);
++}
++
++TEST(PersistentItemLifecycleTest, RestoredAssociationCanBeForgotten) {
++  PersistentItemLifecycle lifecycle;
++  ASSERT_TRUE(lifecycle.AddDormant("favorite"));
++  ASSERT_TRUE(lifecycle.RestoreLive("favorite", 9));
++  EXPECT_EQ(std::optional<std::string_view>("favorite"),
++            lifecycle.GetItemForLiveTab(9));
++  EXPECT_TRUE(lifecycle.Forget("favorite"));
++  EXPECT_FALSE(lifecycle.GetItemForLiveTab(9));
++}
++
++TEST(PersistentItemLifecycleTest, RekeyPreservesLiveAssociation) {
++  PersistentItemLifecycle lifecycle;
++  ASSERT_TRUE(lifecycle.AddDormant("pin"));
++  ASSERT_TRUE(lifecycle.RestoreLive("pin", 41));
++
++  EXPECT_TRUE(lifecycle.Rekey("pin", "favorite"));
++  EXPECT_FALSE(lifecycle.GetState("pin"));
++  EXPECT_EQ(PersistentItemLifecycle::State::kLive,
++            lifecycle.GetState("favorite"));
++  EXPECT_EQ(41u, lifecycle.GetLiveTab("favorite"));
++  EXPECT_EQ(std::optional<std::string_view>("favorite"),
++            lifecycle.GetItemForLiveTab(41));
++
++  ASSERT_TRUE(lifecycle.AddDormant("occupied"));
++  EXPECT_FALSE(lifecycle.Rekey("favorite", "occupied"));
++  EXPECT_EQ(PersistentItemLifecycle::State::kLive,
++            lifecycle.GetState("favorite"));
++  EXPECT_EQ(41u, lifecycle.GetLiveTab("favorite"));
++}
++
++TEST(PersistentItemLifecycleTest, ReconcileForgetsRemovedDurableItems) {
++  PersistentItemLifecycle lifecycle;
++  ASSERT_TRUE(lifecycle.AddDormant("kept"));
++  ASSERT_TRUE(lifecycle.AddDormant("removed"));
++  ASSERT_EQ(PersistentItemLifecycle::ActivationAction::kMaterialize,
++            lifecycle.BeginActivation("removed").action);
++  ASSERT_TRUE(lifecycle.DidMaterialize("removed", 7));
++
++  lifecycle.RetainOnly({"kept"});
++
++  EXPECT_EQ(PersistentItemLifecycle::State::kDormant,
++            lifecycle.GetState("kept"));
++  EXPECT_FALSE(lifecycle.GetState("removed"));
++  EXPECT_FALSE(lifecycle.GetItemForLiveTab(7));
++}
++
++TEST(PersistentItemCodecTest, UpdateAndRemovePreserveNestedOrder) {
++  PersistentNodes nodes = Tree();
++  ASSERT_TRUE(PersistentItemCodec::UpdateLinkHome(
++      nodes, "nested", GURL("https://updated.test/path"), u"Updated"));
++  const PersistentLink* nested = PersistentItemCodec::FindLink(nodes, "nested");
++  ASSERT_TRUE(nested);
++  EXPECT_EQ(GURL("https://updated.test/path"), nested->url);
++  EXPECT_EQ(u"Updated", nested->title);
++
++  ASSERT_TRUE(PersistentItemCodec::RemoveNode(nodes, "nested"));
++  EXPECT_FALSE(PersistentItemCodec::FindLink(nodes, "nested"));
++  const PersistentFolder* outer =
++      PersistentItemCodec::FindFolder(nodes, "outer");
++  ASSERT_TRUE(outer);
++  EXPECT_EQ(1u, outer->children.size());
++  EXPECT_TRUE(PersistentItemCodec::FindLink(nodes, "top"));
++}
++
++TEST(PersistentItemCodecTest, MoveNodeSupportsNestedFoldersAndTreePositions) {
++  PersistentNodes nodes = Tree();
++  nodes.push_back(Link("last", "https://last.test/"));
++
++  ASSERT_TRUE(PersistentItemCodec::MoveNode(nodes, "last", "empty", {}));
++  const PersistentFolder* empty =
++      PersistentItemCodec::FindFolder(nodes, "empty");
++  ASSERT_TRUE(empty);
++  ASSERT_EQ(1u, empty->children.size());
++  EXPECT_EQ("last", std::get<PersistentLink>(empty->children[0].data).id);
++
++  ASSERT_TRUE(PersistentItemCodec::MoveNode(nodes, "empty", {}, "outer"));
++  ASSERT_EQ(3u, nodes.size());
++  EXPECT_EQ("empty", std::get<PersistentFolder>(nodes[1].data).id);
++  EXPECT_EQ("outer", std::get<PersistentFolder>(nodes[2].data).id);
++  EXPECT_TRUE(PersistentItemCodec::FindLink(nodes, "last"));
++}
++
++TEST(PersistentItemCodecTest, MoveNodeMovesWholeFolderSubtrees) {
++  PersistentNodes nodes = Tree();
++  nodes.push_back(
++      {.data = PersistentFolder{.id = "destination", .title = u"Destination"}});
++
++  ASSERT_TRUE(PersistentItemCodec::MoveNode(nodes, "outer", "destination", {}));
++  const PersistentFolder* destination =
++      PersistentItemCodec::FindFolder(nodes, "destination");
++  ASSERT_TRUE(destination);
++  ASSERT_EQ(1u, destination->children.size());
++  EXPECT_EQ("outer",
++            std::get<PersistentFolder>(destination->children[0].data).id);
++  EXPECT_TRUE(PersistentItemCodec::FindLink(nodes, "nested"));
++  EXPECT_TRUE(PersistentItemCodec::FindFolder(nodes, "empty"));
++
++  ASSERT_TRUE(PersistentItemCodec::MoveNode(nodes, "empty", {}, "top"));
++  ASSERT_EQ(3u, nodes.size());
++  EXPECT_EQ("empty", std::get<PersistentFolder>(nodes.front().data).id);
++}
++
++TEST(PersistentItemCodecTest, MoveNodeRejectsCyclesAndForeignBeforeIds) {
++  PersistentNodes nodes = Tree();
++  const PersistentNodes original = nodes;
++
++  EXPECT_FALSE(PersistentItemCodec::MoveNode(nodes, "outer", "empty", {}));
++  EXPECT_FALSE(PersistentItemCodec::MoveNode(nodes, "outer", "outer", {}));
++  EXPECT_FALSE(PersistentItemCodec::MoveNode(nodes, "top", "outer", "top"));
++  EXPECT_FALSE(PersistentItemCodec::MoveNode(nodes, "top", {}, "nested"));
++  EXPECT_EQ(original, nodes);
++}
++
++TEST(PersistentItemCodecTest, MigratesLegacyArcFoldersWithoutChangingInput) {
++  base::DictValue link;
++  link.Set("type", "tab");
++  link.Set("source_id", "one");
++  link.Set("title", "One");
++  link.Set("url", "https://example.test/");
++  base::ListValue children;
++  children.Append(std::move(link));
++
++  base::DictValue folder;
++  folder.Set("type", "folder");
++  folder.Set("source_id", "folder");
++  folder.Set("title", "My Folder");
++  folder.Set("collapsed", true);
++  folder.Set("children", std::move(children));
++  base::ListValue records;
++  records.Append(std::move(folder));
++  const auto original = records.Clone();
++  auto migrated = PersistentItemCodec::DecodeLegacySpacePins(records, "work", "blue");
++  ASSERT_TRUE(migrated);
++  const auto* found = PersistentItemCodec::FindFolder(*migrated, "arc:work:blue:folder");
++  ASSERT_TRUE(found);
++  EXPECT_TRUE(found->collapsed);
++  ASSERT_EQ(1u, found->children.size());
++  EXPECT_EQ("arc:work:blue:one", std::get<PersistentLink>(found->children[0].data).id);
++  EXPECT_EQ(original, records);
++
++  records.Append(records.front().Clone());
++  EXPECT_FALSE(PersistentItemCodec::DecodeLegacySpacePins(records, "work", "blue"));
++  records[1].GetDict().Set("type", "unknown");
++  EXPECT_FALSE(PersistentItemCodec::DecodeLegacySpacePins(records, "work", "blue"));
++}
++
++TEST(PersistentItemCodecTest, CanMoveUsingIdsBorrowedFromTheTree) {
++  PersistentNodes nodes{
++      PersistentNode{.data = PersistentLink{.id = "link"}},
++      PersistentNode{.data = PersistentFolder{.id = "dest"}},
++      PersistentNode{.data = PersistentFolder{.id = "other"}}};
++  const std::string_view link_id = std::get<PersistentLink>(nodes[0].data).id;
++  const std::string_view folder_id = std::get<PersistentFolder>(nodes[1].data).id;
++  ASSERT_TRUE(PersistentItemCodec::MoveNode(nodes, link_id, folder_id, {}));
++  const auto* folder = PersistentItemCodec::FindFolder(nodes, "dest");
++  ASSERT_NE(nullptr, folder);
++  ASSERT_EQ(1u, folder->children.size());
++  EXPECT_EQ("link", std::get<PersistentLink>(folder->children[0].data).id);
++}
++
++TEST(PersistentLiveCollectionTest, FavoritesUsePinnedGridAndPinsUsePinList) {
++  EXPECT_EQ(PersistentLiveCollection::kPinnedGrid,
++            LiveCollectionForKind(PersistentRecordKind::kFavorite));
++  EXPECT_EQ(PersistentLiveCollection::kPinList,
++            LiveCollectionForKind(PersistentRecordKind::kPin));
++}
++
++TEST(AnchoredNavigationPolicyTest, OrdinaryCrossSiteLinksMayDivert) {
++  const GURL home("https://home.test/");
++  const GURL away("https://away.test/");
++  EXPECT_TRUE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kCurrentTab, true, true, home, away));
++  EXPECT_FALSE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kCurrentTab, true, true, home, home));
++  EXPECT_FALSE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kCurrentTab, true, true, home,
++      GURL("https://home.test/#section")));
++  EXPECT_FALSE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kCurrentTab, true, true, home,
++      GURL("https://docs.home.test/guide?step=2")));
++  EXPECT_TRUE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kPageRequestedNewTarget, true, true,
++      home, away));
++  EXPECT_FALSE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kExplicitNewTarget, true, true, home,
++      away));
++  EXPECT_FALSE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kCurrentTab, false, true, home, away));
++  EXPECT_FALSE(ShouldUseOptionalNavigationForAnchoredItem(
++      PersistentNavigationDisposition::kCurrentTab, true, false, home, away));
++}
++
++TEST(PersistentGridPackingTest,
++     PacksDisplayedSlotsThenHiddenHomeTilesInModelOrder) {
++  const std::vector<PersistentGridSlot> dormant = {
++      {.id = "a"}, {.id = "b"}, {.id = "c"}};
++  EXPECT_EQ((std::vector<PersistentGridChild>{
++                {.id = "a", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "b", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "c", .kind = PersistentGridChildKind::kHomeTile}}),
++            PackPersistentGridChildren(dormant));
++
++  const std::vector<PersistentGridSlot> mixed = {{.id = "a", .live = true},
++                                                 {.id = "b"},
++                                                 {.id = "c", .live = true},
++                                                 {.id = "d"}};
++  EXPECT_EQ((std::vector<PersistentGridChild>{
++                {.id = "a", .kind = PersistentGridChildKind::kLiveTab},
++                {.id = "b", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "c", .kind = PersistentGridChildKind::kLiveTab},
++                {.id = "d", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "a", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "c", .kind = PersistentGridChildKind::kHomeTile}}),
++            PackPersistentGridChildren(mixed));
++
++  const std::vector<PersistentGridSlot> restored = {
++      {.id = "a"}, {.id = "b"}, {.id = "c"}, {.id = "d"}};
++  EXPECT_EQ((std::vector<PersistentGridChild>{
++                {.id = "a", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "b", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "c", .kind = PersistentGridChildKind::kHomeTile},
++                {.id = "d", .kind = PersistentGridChildKind::kHomeTile}}),
++            PackPersistentGridChildren(restored));
++}
++
++}  // namespace
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_sidebar_pin_projection.cc b/chrome/browser/ui/helium/helium_sidebar_pin_projection.cc
+new file mode 100644
+index 0000000..892e81a
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_pin_projection.cc
+@@ -0,0 +1,515 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_sidebar_pin_projection.h"
++
++#include <algorithm>
++#include <functional>
++#include <utility>
++
++#include "base/strings/utf_string_conversions.h"
++
++namespace helium {
++namespace {
++
++std::string_view NodeId(const PersistentNode& node) {
++  if (const auto* link = std::get_if<PersistentLink>(&node.data)) {
++    return link->id;
++  }
++  return std::get<PersistentFolder>(node.data).id;
++}
++
++SidebarPinKey MakeKey(std::string_view space_id, std::string_view item_id) {
++  return {.space_id = std::string(space_id), .item_id = std::string(item_id)};
++}
++
++SidebarPinMoveIntent MakeIntent(SidebarPinMoveIntent::Result result,
++                                const SidebarPinKey& source) {
++  return {.result = result, .source = source};
++}
++
++std::u16string LinkTitle(const PersistentLink& link) {
++  std::u16string title =
++      link.title.empty() ? base::UTF8ToUTF16(link.url.host()) : link.title;
++  if (link.split) {
++    title += u" / ";
++    title += link.split->second_title.empty()
++                 ? base::UTF8ToUTF16(link.split->second_url.host())
++                 : link.split->second_title;
++  }
++  return title;
++}
++
++bool HasActiveDescendant(const PersistentNode& node,
++                         const std::optional<std::string>& active_item_id) {
++  if (const auto* link = std::get_if<PersistentLink>(&node.data)) {
++    return active_item_id && link->id == *active_item_id;
++  }
++  for (const PersistentNode& child :
++       std::get<PersistentFolder>(node.data).children) {
++    if (HasActiveDescendant(child, active_item_id)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++HeliumSidebarPinProjection::HeliumSidebarPinProjection(
++    std::string space_id,
++    const PersistentNodes& pins,
++    const LiveBindings& live_bindings,
++    std::optional<SidebarPinKey> active_item)
++    : space_id_(std::move(space_id)) {
++  if (space_id_.empty()) {
++    valid_ = false;
++    return;
++  }
++  if (active_item) {
++    if (active_item->space_id != space_id_ || active_item->item_id.empty()) {
++      valid_ = false;
++      return;
++    }
++    active_item_id_ = std::move(active_item->item_id);
++  }
++  root_ids_.reserve(pins.size());
++  for (const PersistentNode& node : pins) {
++    root_ids_.emplace_back(NodeId(node));
++  }
++  AppendNodes(pins, std::nullopt, 0, false, live_bindings);
++  if (valid_ && active_item_id_) {
++    const auto active = nodes_.find(*active_item_id_);
++    valid_ = active != nodes_.end() &&
++             active->second.kind == SidebarPinRowKind::kPin;
++  }
++  if (!valid_) {
++    rows_.clear();
++    nodes_.clear();
++    root_ids_.clear();
++  }
++}
++
++HeliumSidebarPinProjection::HeliumSidebarPinProjection(
++    const HeliumSidebarPinProjection&) = default;
++HeliumSidebarPinProjection& HeliumSidebarPinProjection::operator=(
++    const HeliumSidebarPinProjection&) = default;
++HeliumSidebarPinProjection::~HeliumSidebarPinProjection() = default;
++
++const SidebarPinRow* HeliumSidebarPinProjection::FindVisibleRow(
++    const SidebarPinKey& key) const {
++  if (!valid_ || key.space_id != space_id_) {
++    return nullptr;
++  }
++  const auto row = std::ranges::find(rows_, key, &SidebarPinRow::key);
++  return row == rows_.end() ? nullptr : &*row;
++}
++
++std::optional<SidebarPinPlacement>
++HeliumSidebarPinProjection::GetDurablePlacement(
++    const SidebarPinKey& key) const {
++  const NodeMetadata* node = FindNode(key);
++  if (!node) {
++    return std::nullopt;
++  }
++
++  const std::vector<std::string>* siblings = nullptr;
++  SidebarPinPlacement placement;
++  if (node->parent_id) {
++    const auto parent = nodes_.find(*node->parent_id);
++    if (parent == nodes_.end() ||
++        parent->second.kind != SidebarPinRowKind::kFolder) {
++      return std::nullopt;
++    }
++    siblings = &parent->second.child_ids;
++    placement.parent = MakeKey(space_id_, *node->parent_id);
++  } else {
++    siblings = &root_ids_;
++  }
++  if (node->sibling_index >= siblings->size() ||
++      (*siblings)[node->sibling_index] != key.item_id) {
++    return std::nullopt;
++  }
++  if (node->sibling_index + 1 < siblings->size()) {
++    placement.before = MakeKey(space_id_, (*siblings)[node->sibling_index + 1]);
++  }
++  return placement;
++}
++
++void HeliumSidebarPinProjection::AppendNodes(
++    const PersistentNodes& nodes,
++    std::optional<std::string_view> parent_id,
++    size_t depth,
++    bool only_active,
++    const LiveBindings& live_bindings) {
++  if (!valid_) {
++    return;
++  }
++  if (parent_id) {
++    const auto parent = nodes_.find(*parent_id);
++    if (parent == nodes_.end() ||
++        parent->second.kind != SidebarPinRowKind::kFolder) {
++      valid_ = false;
++      return;
++    }
++  }
++  for (size_t index = 0; index < nodes.size(); ++index) {
++    const PersistentNode& node = nodes[index];
++    const std::string id(NodeId(node));
++    if (id.empty() || nodes_.contains(id)) {
++      valid_ = false;
++      return;
++    }
++    const auto* folder = std::get_if<PersistentFolder>(&node.data);
++    const auto* link = std::get_if<PersistentLink>(&node.data);
++    const auto binding = live_bindings.find(id);
++    const bool selected = active_item_id_ && id == *active_item_id_;
++
++    NodeMetadata metadata{
++        .kind = folder ? SidebarPinRowKind::kFolder : SidebarPinRowKind::kPin,
++        .parent_id =
++            parent_id ? std::optional<std::string>(*parent_id) : std::nullopt,
++        .sibling_index = index,
++        .collapsed = folder && folder->collapsed,
++        .selected = selected,
++        .split = link && link->split.has_value(),
++        .live_tab_handle = !folder && binding != live_bindings.end()
++                               ? std::optional<int32_t>(binding->second)
++                               : std::nullopt,
++        .title = folder ? folder->title : LinkTitle(*link),
++        .url = link ? link->url : GURL(),
++    };
++    if (folder) {
++      metadata.child_ids.reserve(folder->children.size());
++      for (const PersistentNode& child : folder->children) {
++        metadata.child_ids.emplace_back(NodeId(child));
++      }
++    }
++    nodes_.emplace(id, std::move(metadata));
++
++    if (!only_active || HasActiveDescendant(node, active_item_id_)) {
++      SidebarPinRow row{
++          .key = MakeKey(space_id_, id),
++          .kind = folder ? SidebarPinRowKind::kFolder : SidebarPinRowKind::kPin,
++          .depth = depth,
++          .parent = parent_id ? std::optional<SidebarPinKey>(
++                                    MakeKey(space_id_, *parent_id))
++                              : std::nullopt,
++          .collapsed = folder && folder->collapsed,
++          .selected = selected,
++          .split = link && link->split.has_value(),
++          .title = folder ? folder->title : LinkTitle(*link),
++          .url = link ? link->url : GURL(),
++      };
++      row.live_tab_handle = !folder && binding != live_bindings.end()
++                                ? std::optional<int32_t>(binding->second)
++                                : std::nullopt;
++      rows_.push_back(std::move(row));
++    }
++
++    if (folder) {
++      AppendNodes(folder->children, id, depth + 1,
++                  only_active || folder->collapsed, live_bindings);
++      if (!valid_) {
++        return;
++      }
++    }
++  }
++}
++
++const HeliumSidebarPinProjection::NodeMetadata*
++HeliumSidebarPinProjection::FindNode(const SidebarPinKey& key) const {
++  if (!valid_ || key.space_id != space_id_) {
++    return nullptr;
++  }
++  const auto found = nodes_.find(key.item_id);
++  return found == nodes_.end() ? nullptr : &found->second;
++}
++
++SidebarPinMoveIntent ResolveSidebarPinDrop(
++    const HeliumSidebarPinProjection& projection,
++    const SidebarPinKey& source,
++    const std::optional<SidebarPinDropTarget>& target) {
++  if (!projection.valid_) {
++    return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++  }
++  if (!target) {
++    return MakeIntent(SidebarPinMoveIntent::Result::kCancel, source);
++  }
++  const HeliumSidebarPinProjection::NodeMetadata* source_node =
++      projection.FindNode(source);
++  if (!source_node || !projection.FindVisibleRow(source)) {
++    return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++  }
++
++  const HeliumSidebarPinProjection::NodeMetadata* target_node =
++      projection.FindNode(target->key);
++  if (!target_node || !projection.FindVisibleRow(target->key)) {
++    return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++  }
++  if (target->position == SidebarPinDropPosition::kInside &&
++      target_node->kind != SidebarPinRowKind::kFolder) {
++    return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++  }
++
++  std::optional<std::string> destination_parent_id;
++  size_t insertion_index = 0;
++  const std::vector<std::string>* destination_siblings = nullptr;
++  if (target->position == SidebarPinDropPosition::kInside) {
++    destination_parent_id = target->key.item_id;
++    destination_siblings = &target_node->child_ids;
++    insertion_index = destination_siblings->size();
++  } else {
++    destination_parent_id = target_node->parent_id;
++    if (destination_parent_id) {
++      const auto parent = projection.nodes_.find(*destination_parent_id);
++      if (parent == projection.nodes_.end() ||
++          parent->second.kind != SidebarPinRowKind::kFolder) {
++        return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++      }
++      destination_siblings = &parent->second.child_ids;
++    } else {
++      destination_siblings = &projection.root_ids_;
++    }
++    insertion_index = target_node->sibling_index;
++    if (target->position == SidebarPinDropPosition::kAfter) {
++      ++insertion_index;
++    }
++  }
++
++  // A folder cannot be made a child of itself or any node in its subtree.
++  for (std::optional<std::string> ancestor = destination_parent_id; ancestor;) {
++    if (*ancestor == source.item_id) {
++      return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++    }
++    const auto ancestor_node = projection.nodes_.find(*ancestor);
++    if (ancestor_node == projection.nodes_.end() ||
++        ancestor_node->second.kind != SidebarPinRowKind::kFolder) {
++      return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++    }
++    ancestor = ancestor_node->second.parent_id;
++  }
++
++  const bool same_parent = source_node->parent_id == destination_parent_id;
++  if (same_parent && source_node->sibling_index < insertion_index) {
++    --insertion_index;
++  }
++  if (same_parent && insertion_index == source_node->sibling_index) {
++    return MakeIntent(SidebarPinMoveIntent::Result::kNoOp, source);
++  }
++
++  std::vector<std::string> siblings_without_source;
++  siblings_without_source.reserve(destination_siblings->size());
++  for (const std::string& id : *destination_siblings) {
++    if (id != source.item_id) {
++      siblings_without_source.push_back(id);
++    }
++  }
++  if (insertion_index > siblings_without_source.size()) {
++    return MakeIntent(SidebarPinMoveIntent::Result::kInvalid, source);
++  }
++
++  SidebarPinMoveIntent intent =
++      MakeIntent(SidebarPinMoveIntent::Result::kMove, source);
++  if (destination_parent_id) {
++    intent.parent = MakeKey(projection.space_id_, *destination_parent_id);
++  }
++  if (insertion_index < siblings_without_source.size()) {
++    intent.before =
++        MakeKey(projection.space_id_, siblings_without_source[insertion_index]);
++  }
++  return intent;
++}
++
++std::optional<SidebarPinPlacement> ResolveSidebarPinInsertion(
++    const HeliumSidebarPinProjection& projection,
++    const std::optional<SidebarPinDropTarget>& target) {
++  if (!projection.valid()) {
++    return std::nullopt;
++  }
++  if (!target) {
++    return SidebarPinPlacement{};
++  }
++  const SidebarPinRow* target_row = projection.FindVisibleRow(target->key);
++  if (!target_row) {
++    return std::nullopt;
++  }
++  if (target->position == SidebarPinDropPosition::kInside) {
++    if (target_row->kind != SidebarPinRowKind::kFolder) {
++      return std::nullopt;
++    }
++    return SidebarPinPlacement{.parent = target->key};
++  }
++
++  std::optional<SidebarPinPlacement> target_placement =
++      projection.GetDurablePlacement(target->key);
++  if (!target_placement) {
++    return std::nullopt;
++  }
++  if (target->position == SidebarPinDropPosition::kBefore) {
++    target_placement->before = target->key;
++  }
++  return target_placement;
++}
++
++std::optional<std::vector<SidebarPinRow>> PreviewSidebarPinMove(
++    const HeliumSidebarPinProjection& projection,
++    const SidebarPinMoveIntent& intent) {
++  if (!projection.valid_ ||
++      (intent.result != SidebarPinMoveIntent::Result::kMove &&
++       intent.result != SidebarPinMoveIntent::Result::kNoOp)) {
++    return std::nullopt;
++  }
++  const HeliumSidebarPinProjection::NodeMetadata* source_node =
++      projection.FindNode(intent.source);
++  if (!source_node || !projection.FindVisibleRow(intent.source)) {
++    return std::nullopt;
++  }
++  if (intent.result == SidebarPinMoveIntent::Result::kNoOp) {
++    if (intent.parent || intent.before) {
++      return std::nullopt;
++    }
++    return projection.rows_;
++  }
++
++  if ((intent.parent && intent.parent->space_id != projection.space_id_) ||
++      (intent.before && intent.before->space_id != projection.space_id_)) {
++    return std::nullopt;
++  }
++
++  const std::optional<std::string> destination_parent_id =
++      intent.parent ? std::optional<std::string>(intent.parent->item_id)
++                    : std::nullopt;
++  if (destination_parent_id) {
++    const auto parent = projection.nodes_.find(*destination_parent_id);
++    if (parent == projection.nodes_.end() ||
++        parent->second.kind != SidebarPinRowKind::kFolder) {
++      return std::nullopt;
++    }
++  }
++  for (std::optional<std::string> ancestor = destination_parent_id; ancestor;) {
++    if (*ancestor == intent.source.item_id) {
++      return std::nullopt;
++    }
++    const auto ancestor_node = projection.nodes_.find(*ancestor);
++    if (ancestor_node == projection.nodes_.end() ||
++        ancestor_node->second.kind != SidebarPinRowKind::kFolder) {
++      return std::nullopt;
++    }
++    ancestor = ancestor_node->second.parent_id;
++  }
++
++  std::map<std::string, std::vector<std::string>, std::less<>> children;
++  children.emplace("", projection.root_ids_);
++  for (const auto& [id, node] : projection.nodes_) {
++    if (node.kind == SidebarPinRowKind::kFolder) {
++      children.emplace(id, node.child_ids);
++    }
++  }
++
++  const std::string source_parent_id =
++      source_node->parent_id.value_or(std::string());
++  auto source_siblings = children.find(source_parent_id);
++  if (source_siblings == children.end()) {
++    return std::nullopt;
++  }
++  const auto source_position =
++      std::ranges::find(source_siblings->second, intent.source.item_id);
++  if (source_position == source_siblings->second.end()) {
++    return std::nullopt;
++  }
++  source_siblings->second.erase(source_position);
++
++  auto destination_siblings =
++      children.find(destination_parent_id.value_or(std::string()));
++  if (destination_siblings == children.end()) {
++    return std::nullopt;
++  }
++  auto insertion_position = destination_siblings->second.end();
++  if (intent.before) {
++    if (intent.before->item_id == intent.source.item_id) {
++      return std::nullopt;
++    }
++    insertion_position =
++        std::ranges::find(destination_siblings->second, intent.before->item_id);
++    if (insertion_position == destination_siblings->second.end()) {
++      return std::nullopt;
++    }
++  }
++  destination_siblings->second.insert(insertion_position,
++                                      intent.source.item_id);
++
++  bool preview_valid = true;
++  std::function<bool(std::string_view)> has_active_descendant =
++      [&](std::string_view id) {
++        const auto node = projection.nodes_.find(id);
++        if (node == projection.nodes_.end()) {
++          preview_valid = false;
++          return false;
++        }
++        if (node->second.kind == SidebarPinRowKind::kPin) {
++          return projection.active_item_id_ &&
++                 id == *projection.active_item_id_;
++        }
++        const auto child_ids = children.find(id);
++        if (child_ids == children.end()) {
++          preview_valid = false;
++          return false;
++        }
++        for (const std::string& child_id : child_ids->second) {
++          if (has_active_descendant(child_id)) {
++            return true;
++          }
++        }
++        return false;
++      };
++
++  std::vector<SidebarPinRow> preview_rows;
++  std::function<void(std::string_view, size_t, bool)> append_rows =
++      [&](std::string_view parent_id, size_t depth, bool only_active) {
++        const auto siblings = children.find(parent_id);
++        if (siblings == children.end()) {
++          preview_valid = false;
++          return;
++        }
++        for (const std::string& id : siblings->second) {
++          const auto node = projection.nodes_.find(id);
++          if (node == projection.nodes_.end()) {
++            preview_valid = false;
++            return;
++          }
++          if (only_active && !has_active_descendant(id)) {
++            continue;
++          }
++          preview_rows.push_back(SidebarPinRow{
++              .key = MakeKey(projection.space_id_, id),
++              .kind = node->second.kind,
++              .depth = depth,
++              .parent = parent_id.empty()
++                            ? std::nullopt
++                            : std::optional<SidebarPinKey>(
++                                  MakeKey(projection.space_id_, parent_id)),
++              .collapsed = node->second.collapsed,
++              .selected = node->second.selected,
++              .split = node->second.split,
++              .live_tab_handle = node->second.live_tab_handle,
++              .title = node->second.title,
++              .url = node->second.url,
++          });
++          if (node->second.kind == SidebarPinRowKind::kFolder) {
++            append_rows(id, depth + 1, only_active || node->second.collapsed);
++            if (!preview_valid) {
++              return;
++            }
++          }
++        }
++      };
++  append_rows("", 0, false);
++  if (!preview_valid) {
++    return std::nullopt;
++  }
++  return preview_rows;
++}
++
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_sidebar_pin_projection.h b/chrome/browser/ui/helium/helium_sidebar_pin_projection.h
+new file mode 100644
+index 0000000..ce15ef6
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_pin_projection.h
+@@ -0,0 +1,163 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_PIN_PROJECTION_H_
++#define CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_PIN_PROJECTION_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "chrome/browser/ui/helium/helium_persistent_item_model.h"
++
++namespace helium {
++
++// Identifies one durable Pin within one Space. Persistent item ids are only
++// unique within a Space, so sidebar identity must always retain both parts.
++struct SidebarPinKey {
++  std::string space_id;
++  std::string item_id;
++  bool operator==(const SidebarPinKey&) const = default;
++};
++
++enum class SidebarPinRowKind { kPin, kFolder };
++
++// A renderer-facing row. The live handle is opaque session metadata and does
++// not transfer ownership of either persistence or a TabInterface.
++struct SidebarPinRow {
++  SidebarPinKey key;
++  SidebarPinRowKind kind = SidebarPinRowKind::kPin;
++  size_t depth = 0;
++  std::optional<SidebarPinKey> parent;
++  bool collapsed = false;
++  bool selected = false;
++  bool split = false;
++  std::optional<int32_t> live_tab_handle;
++  std::u16string title;
++  GURL url;
++  bool operator==(const SidebarPinRow&) const = default;
++};
++
++enum class SidebarPinDropPosition { kBefore, kInside, kAfter };
++
++struct SidebarPinDropTarget {
++  SidebarPinKey key;
++  SidebarPinDropPosition position = SidebarPinDropPosition::kBefore;
++  bool operator==(const SidebarPinDropTarget&) const = default;
++};
++
++// A pure description of the durable tree operation represented by a drop.
++// Null parent means the Space root and null before means append.
++struct SidebarPinMoveIntent {
++  enum class Result { kCancel, kNoOp, kMove, kInvalid };
++
++  Result result = Result::kInvalid;
++  SidebarPinKey source;
++  std::optional<SidebarPinKey> parent;
++  std::optional<SidebarPinKey> before;
++  bool operator==(const SidebarPinMoveIntent&) const = default;
++};
++
++// The node's current durable tree position. Null parent means the Space root
++// and null before means the node is last among its durable siblings.
++struct SidebarPinPlacement {
++  std::optional<SidebarPinKey> parent;
++  std::optional<SidebarPinKey> before;
++  bool operator==(const SidebarPinPlacement&) const = default;
++};
++
++// An ephemeral read model for one Space's durable Pin tree. Rebuilding the
++// projection updates presentation metadata while stable qualified keys keep
++// existing rows and drag transactions identifiable. Although persisted trees
++// normally arrive prevalidated by PersistentItemCodec, direct callers are also
++// checked for blank or duplicate ids and inconsistent parent metadata. An
++// invalid projection exposes no rows and rejects lookups and drops. Live
++// bindings annotate rows independently; only the qualified active item may
++// expose its descendant path through a collapsed folder.
++class HeliumSidebarPinProjection {
++ public:
++  using LiveBindings = std::map<std::string, int32_t, std::less<>>;
++
++  HeliumSidebarPinProjection(
++      std::string space_id,
++      const PersistentNodes& pins,
++      const LiveBindings& live_bindings = {},
++      std::optional<SidebarPinKey> active_item = std::nullopt);
++  HeliumSidebarPinProjection(const HeliumSidebarPinProjection&);
++  HeliumSidebarPinProjection& operator=(const HeliumSidebarPinProjection&);
++  ~HeliumSidebarPinProjection();
++
++  bool valid() const { return valid_; }
++  const std::string& space_id() const { return space_id_; }
++  const std::vector<SidebarPinRow>& rows() const { return rows_; }
++  const SidebarPinRow* FindVisibleRow(const SidebarPinKey& key) const;
++  // Uses the complete durable tree, including rows hidden by collapsed
++  // folders, so `before` is suitable for a lossless MoveNode round trip.
++  std::optional<SidebarPinPlacement> GetDurablePlacement(
++      const SidebarPinKey& key) const;
++
++ private:
++  struct NodeMetadata {
++    SidebarPinRowKind kind = SidebarPinRowKind::kPin;
++    std::optional<std::string> parent_id;
++    std::vector<std::string> child_ids;
++    size_t sibling_index = 0;
++    bool collapsed = false;
++    bool selected = false;
++    bool split = false;
++    std::optional<int32_t> live_tab_handle;
++    std::u16string title;
++    GURL url;
++  };
++
++  void AppendNodes(const PersistentNodes& nodes,
++                   std::optional<std::string_view> parent_id,
++                   size_t depth,
++                   bool only_active,
++                   const LiveBindings& live_bindings);
++  const NodeMetadata* FindNode(const SidebarPinKey& key) const;
++
++  friend SidebarPinMoveIntent ResolveSidebarPinDrop(
++      const HeliumSidebarPinProjection& projection,
++      const SidebarPinKey& source,
++      const std::optional<SidebarPinDropTarget>& target);
++  friend std::optional<std::vector<SidebarPinRow>> PreviewSidebarPinMove(
++      const HeliumSidebarPinProjection& projection,
++      const SidebarPinMoveIntent& intent);
++
++  std::string space_id_;
++  std::vector<SidebarPinRow> rows_;
++  std::map<std::string, NodeMetadata, std::less<>> nodes_;
++  std::vector<std::string> root_ids_;
++  std::optional<std::string> active_item_id_;
++  bool valid_ = true;
++};
++
++SidebarPinMoveIntent ResolveSidebarPinDrop(
++    const HeliumSidebarPinProjection& projection,
++    const SidebarPinKey& source,
++    const std::optional<SidebarPinDropTarget>& target);
++
++// Resolves an external item insertion without pretending that item already
++// belongs to the durable Pin tree. A null target is root append, which is the
++// only valid destination when a Space has no Pins yet.
++std::optional<SidebarPinPlacement> ResolveSidebarPinInsertion(
++    const HeliumSidebarPinProjection& projection,
++    const std::optional<SidebarPinDropTarget>& target);
++
++// Returns the visible rows after logically applying a validated move without
++// changing the projection or durable tree. A valid no-op returns an exact copy
++// of the current rows. Invalid and cancelled intents fail closed with nullopt.
++std::optional<std::vector<SidebarPinRow>> PreviewSidebarPinMove(
++    const HeliumSidebarPinProjection& projection,
++    const SidebarPinMoveIntent& intent);
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_UI_HELIUM_HELIUM_SIDEBAR_PIN_PROJECTION_H_
+diff --git a/chrome/browser/ui/helium/helium_sidebar_pin_projection_unittest.cc b/chrome/browser/ui/helium/helium_sidebar_pin_projection_unittest.cc
+new file mode 100644
+index 0000000..278a56e
+--- /dev/null
++++ b/chrome/browser/ui/helium/helium_sidebar_pin_projection_unittest.cc
+@@ -0,0 +1,419 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/helium/helium_sidebar_pin_projection.h"
++
++#include <algorithm>
++
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace helium {
++namespace {
++
++PersistentNode Pin(std::string id) {
++  return {.data = PersistentLink{.id = std::move(id),
++                                 .title = u"Pin",
++                                 .url = GURL("https://pin.test/")}};
++}
++
++PersistentNode Folder(std::string id,
++                      PersistentNodes children,
++                      bool collapsed = false) {
++  return {.data = PersistentFolder{.id = std::move(id),
++                                   .title = u"Folder",
++                                   .collapsed = collapsed,
++                                   .children = std::move(children)}};
++}
++
++PersistentNodes PinTree(bool collapsed = false, bool inner_collapsed = false) {
++  PersistentNodes inner_children;
++  inner_children.push_back(Pin("deep"));
++  PersistentNodes outer_children;
++  outer_children.push_back(Pin("first"));
++  outer_children.push_back(
++      Folder("inner", std::move(inner_children), inner_collapsed));
++  outer_children.push_back(Pin("last"));
++
++  PersistentNodes result;
++  result.push_back(Pin("top"));
++  result.push_back(Folder("outer", std::move(outer_children), collapsed));
++  result.push_back(Pin("tail"));
++  return result;
++}
++
++SidebarPinKey Key(std::string item_id, std::string space_id = "space-a") {
++  return {.space_id = std::move(space_id), .item_id = std::move(item_id)};
++}
++
++SidebarPinDropTarget Drop(std::string item_id,
++                          SidebarPinDropPosition position) {
++  return {.key = Key(std::move(item_id)), .position = position};
++}
++
++TEST(HeliumSidebarPinProjectionTest, FlattensNestedFoldersInTreeOrder) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++
++  ASSERT_EQ(7u, projection.rows().size());
++  EXPECT_EQ(Key("top"), projection.rows()[0].key);
++  EXPECT_EQ(Key("outer"), projection.rows()[1].key);
++  EXPECT_EQ(SidebarPinRowKind::kFolder, projection.rows()[1].kind);
++  EXPECT_EQ(0u, projection.rows()[1].depth);
++  EXPECT_EQ(Key("first"), projection.rows()[2].key);
++  EXPECT_EQ(1u, projection.rows()[2].depth);
++  EXPECT_EQ(std::optional(Key("outer")), projection.rows()[2].parent);
++  EXPECT_EQ(Key("inner"), projection.rows()[3].key);
++  EXPECT_EQ(Key("deep"), projection.rows()[4].key);
++  EXPECT_EQ(2u, projection.rows()[4].depth);
++  EXPECT_EQ(std::optional(Key("inner")), projection.rows()[4].parent);
++  EXPECT_EQ(Key("last"), projection.rows()[5].key);
++  EXPECT_EQ(Key("tail"), projection.rows()[6].key);
++}
++
++TEST(HeliumSidebarPinProjectionTest, CollapsedFolderHidesOnlyItsDescendants) {
++  HeliumSidebarPinProjection projection("space-a", PinTree(true));
++
++  ASSERT_EQ(3u, projection.rows().size());
++  EXPECT_EQ(Key("top"), projection.rows()[0].key);
++  EXPECT_EQ(Key("outer"), projection.rows()[1].key);
++  EXPECT_TRUE(projection.rows()[1].collapsed);
++  EXPECT_EQ(Key("tail"), projection.rows()[2].key);
++  EXPECT_EQ(nullptr, projection.FindVisibleRow(Key("deep")));
++  EXPECT_EQ(SidebarPinMoveIntent::Result::kInvalid,
++            ResolveSidebarPinDrop(projection, Key("top"),
++                                  Drop("deep", SidebarPinDropPosition::kBefore))
++                .result);
++}
++
++TEST(HeliumSidebarPinProjectionTest,
++     CollapsedFoldersExposeOnlyNestedActivePaths) {
++  HeliumSidebarPinProjection::LiveBindings bindings = {
++      {"first", 40}, {"deep", 42}, {"last", 43}, {"tail", 44}};
++  HeliumSidebarPinProjection projection("space-a", PinTree(true, true),
++                                        bindings, Key("deep"));
++
++  ASSERT_EQ(5u, projection.rows().size());
++  EXPECT_EQ(Key("top"), projection.rows()[0].key);
++  EXPECT_EQ(Key("outer"), projection.rows()[1].key);
++  EXPECT_TRUE(projection.rows()[1].collapsed);
++  EXPECT_EQ(Key("inner"), projection.rows()[2].key);
++  EXPECT_EQ(1u, projection.rows()[2].depth);
++  EXPECT_TRUE(projection.rows()[2].collapsed);
++  EXPECT_EQ(Key("deep"), projection.rows()[3].key);
++  EXPECT_EQ(2u, projection.rows()[3].depth);
++  EXPECT_EQ(42, projection.rows()[3].live_tab_handle);
++  EXPECT_EQ(Key("tail"), projection.rows()[4].key);
++  EXPECT_EQ(44, projection.rows()[4].live_tab_handle);
++  EXPECT_EQ(nullptr, projection.FindVisibleRow(Key("first")));
++  EXPECT_EQ(nullptr, projection.FindVisibleRow(Key("last")));
++}
++
++TEST(HeliumSidebarPinProjectionTest,
++     DurablePlacementIncludesHiddenNextSibling) {
++  HeliumSidebarPinProjection::LiveBindings bindings = {{"first", 42}};
++  HeliumSidebarPinProjection projection("space-a", PinTree(true), bindings,
++                                        Key("first"));
++
++  ASSERT_TRUE(projection.FindVisibleRow(Key("first")));
++  EXPECT_EQ(nullptr, projection.FindVisibleRow(Key("inner")));
++  const auto placement = projection.GetDurablePlacement(Key("first"));
++  ASSERT_TRUE(placement);
++  EXPECT_EQ(
++      (SidebarPinPlacement{.parent = Key("outer"), .before = Key("inner")}),
++      *placement);
++  EXPECT_FALSE(projection.GetDurablePlacement(Key("first", "space-b")));
++  EXPECT_FALSE(projection.GetDurablePlacement(Key("missing")));
++}
++
++TEST(HeliumSidebarPinProjectionTest,
++     StableIdentitySurvivesDormantAndLiveMetadataChanges) {
++  HeliumSidebarPinProjection dormant("space-a", PinTree());
++  HeliumSidebarPinProjection::LiveBindings bindings = {{"first", 42}};
++  HeliumSidebarPinProjection live("space-a", PinTree(), bindings);
++
++  const SidebarPinRow* dormant_row = dormant.FindVisibleRow(Key("first"));
++  const SidebarPinRow* live_row = live.FindVisibleRow(Key("first"));
++  ASSERT_TRUE(dormant_row);
++  ASSERT_TRUE(live_row);
++  EXPECT_EQ(dormant_row->key, live_row->key);
++  EXPECT_FALSE(dormant_row->live_tab_handle);
++  EXPECT_EQ(42, live_row->live_tab_handle);
++}
++
++TEST(HeliumSidebarPinProjectionTest,
++     RowsCarryDurableAndSessionPresentationMetadata) {
++  HeliumSidebarPinProjection::LiveBindings bindings = {{"first", 42}};
++  HeliumSidebarPinProjection projection("space-a", PinTree(), bindings,
++                                        Key("first"));
++
++  const SidebarPinRow* folder = projection.FindVisibleRow(Key("outer"));
++  const SidebarPinRow* pin = projection.FindVisibleRow(Key("first"));
++  ASSERT_TRUE(folder);
++  ASSERT_TRUE(pin);
++  EXPECT_EQ(u"Folder", folder->title);
++  EXPECT_TRUE(folder->url.is_empty());
++  EXPECT_FALSE(folder->selected);
++  EXPECT_EQ(u"Pin", pin->title);
++  EXPECT_EQ(GURL("https://pin.test/"), pin->url);
++  EXPECT_TRUE(pin->selected);
++  EXPECT_EQ(42, pin->live_tab_handle);
++}
++
++TEST(HeliumSidebarPinProjectionTest, ResolvesBeforeAndInsideFolderTargets) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++
++  SidebarPinMoveIntent before = ResolveSidebarPinDrop(
++      projection, Key("tail"), Drop("outer", SidebarPinDropPosition::kBefore));
++  EXPECT_EQ(SidebarPinMoveIntent::Result::kMove, before.result);
++  EXPECT_FALSE(before.parent);
++  EXPECT_EQ(std::optional(Key("outer")), before.before);
++
++  SidebarPinMoveIntent inside = ResolveSidebarPinDrop(
++      projection, Key("tail"), Drop("inner", SidebarPinDropPosition::kInside));
++  EXPECT_EQ(SidebarPinMoveIntent::Result::kMove, inside.result);
++  EXPECT_EQ(std::optional(Key("inner")), inside.parent);
++  EXPECT_FALSE(inside.before);
++}
++
++TEST(HeliumSidebarPinProjectionTest,
++     ResolvesExternalInsertionIncludingEmptyRoot) {
++  HeliumSidebarPinProjection empty("space-a", {});
++  EXPECT_EQ(SidebarPinPlacement{},
++            ResolveSidebarPinInsertion(empty, std::nullopt));
++
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++  const SidebarPinKey folder = Key("outer");
++  const SidebarPinKey child = Key("first");
++
++  EXPECT_EQ((SidebarPinPlacement{.parent = folder}),
++            ResolveSidebarPinInsertion(
++                projection,
++                SidebarPinDropTarget{
++                    .key = folder,
++                    .position = SidebarPinDropPosition::kInside}));
++  EXPECT_EQ((SidebarPinPlacement{.parent = folder, .before = child}),
++            ResolveSidebarPinInsertion(
++                projection,
++                SidebarPinDropTarget{
++                    .key = child,
++                    .position = SidebarPinDropPosition::kBefore}));
++}
++
++TEST(HeliumSidebarPinProjectionTest, ExcludesFolderSubtreeDestinations) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++
++  EXPECT_EQ(
++      SidebarPinMoveIntent::Result::kInvalid,
++      ResolveSidebarPinDrop(projection, Key("outer"),
++                            Drop("inner", SidebarPinDropPosition::kInside))
++          .result);
++  EXPECT_EQ(SidebarPinMoveIntent::Result::kInvalid,
++            ResolveSidebarPinDrop(projection, Key("outer"),
++                                  Drop("deep", SidebarPinDropPosition::kBefore))
++                .result);
++}
++
++TEST(HeliumSidebarPinProjectionTest, DistinguishesCancelNoOpAndInvalidDrops) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++
++  EXPECT_EQ(SidebarPinMoveIntent::Result::kCancel,
++            ResolveSidebarPinDrop(projection, Key("top"), std::nullopt).result);
++  EXPECT_EQ(
++      SidebarPinMoveIntent::Result::kCancel,
++      ResolveSidebarPinDrop(projection, Key("gone"), std::nullopt).result);
++  EXPECT_EQ(
++      SidebarPinMoveIntent::Result::kNoOp,
++      ResolveSidebarPinDrop(projection, Key("top"),
++                            Drop("outer", SidebarPinDropPosition::kBefore))
++          .result);
++  EXPECT_EQ(SidebarPinMoveIntent::Result::kNoOp,
++            ResolveSidebarPinDrop(projection, Key("last"),
++                                  Drop("last", SidebarPinDropPosition::kAfter))
++                .result);
++  EXPECT_EQ(
++      SidebarPinMoveIntent::Result::kInvalid,
++      ResolveSidebarPinDrop(projection, Key("top"),
++                            Drop("first", SidebarPinDropPosition::kInside))
++          .result);
++}
++
++TEST(HeliumSidebarPinProjectionTest, QualifiesIdentityAndDropsBySpace) {
++  HeliumSidebarPinProjection first("space-a", PinTree());
++  HeliumSidebarPinProjection second("space-b", PinTree());
++
++  ASSERT_TRUE(first.FindVisibleRow(Key("top", "space-a")));
++  ASSERT_TRUE(second.FindVisibleRow(Key("top", "space-b")));
++  EXPECT_NE(first.rows().front().key, second.rows().front().key);
++  EXPECT_EQ(nullptr, first.FindVisibleRow(Key("top", "space-b")));
++  EXPECT_EQ(
++      SidebarPinMoveIntent::Result::kInvalid,
++      ResolveSidebarPinDrop(first, Key("top", "space-b"),
++                            Drop("outer", SidebarPinDropPosition::kBefore))
++          .result);
++}
++
++TEST(HeliumSidebarPinProjectionTest, PreviewReordersWithoutMutatingProjection) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++  const std::vector<SidebarPinRow> original = projection.rows();
++  const SidebarPinMoveIntent intent = ResolveSidebarPinDrop(
++      projection, Key("tail"), Drop("top", SidebarPinDropPosition::kBefore));
++
++  const auto preview = PreviewSidebarPinMove(projection, intent);
++
++  ASSERT_TRUE(preview);
++  ASSERT_EQ(7u, preview->size());
++  EXPECT_EQ(Key("tail"), (*preview)[0].key);
++  EXPECT_EQ(Key("top"), (*preview)[1].key);
++  EXPECT_EQ(Key("outer"), (*preview)[2].key);
++  EXPECT_EQ(original, projection.rows());
++}
++
++TEST(HeliumSidebarPinProjectionTest, PreviewReparentsAndRecomputesDepth) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++  const SidebarPinMoveIntent intent = ResolveSidebarPinDrop(
++      projection, Key("tail"), Drop("inner", SidebarPinDropPosition::kInside));
++
++  const auto preview = PreviewSidebarPinMove(projection, intent);
++
++  ASSERT_TRUE(preview);
++  const auto tail =
++      std::ranges::find(*preview, Key("tail"), &SidebarPinRow::key);
++  ASSERT_NE(preview->end(), tail);
++  EXPECT_EQ(2u, tail->depth);
++  EXPECT_EQ(std::optional(Key("inner")), tail->parent);
++  ASSERT_TRUE(projection.FindVisibleRow(Key("tail")));
++  EXPECT_EQ(0u, projection.FindVisibleRow(Key("tail"))->depth);
++}
++
++TEST(HeliumSidebarPinProjectionTest, PreviewMovesFolderSubtreeContinuously) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++  const SidebarPinMoveIntent intent = ResolveSidebarPinDrop(
++      projection, Key("outer"), Drop("tail", SidebarPinDropPosition::kAfter));
++
++  const auto preview = PreviewSidebarPinMove(projection, intent);
++
++  ASSERT_TRUE(preview);
++  ASSERT_EQ(7u, preview->size());
++  EXPECT_EQ(Key("top"), (*preview)[0].key);
++  EXPECT_EQ(Key("tail"), (*preview)[1].key);
++  EXPECT_EQ(Key("outer"), (*preview)[2].key);
++  EXPECT_EQ(Key("first"), (*preview)[3].key);
++  EXPECT_EQ(Key("inner"), (*preview)[4].key);
++  EXPECT_EQ(Key("deep"), (*preview)[5].key);
++  EXPECT_EQ(Key("last"), (*preview)[6].key);
++  EXPECT_EQ(1u, (*preview)[3].depth);
++  EXPECT_EQ(2u, (*preview)[5].depth);
++}
++
++TEST(HeliumSidebarPinProjectionTest,
++     PreviewRespectsCollapsedFoldersAndActivePaths) {
++  HeliumSidebarPinProjection dormant("space-a", PinTree(true));
++  const SidebarPinMoveIntent dormant_intent = ResolveSidebarPinDrop(
++      dormant, Key("tail"), Drop("outer", SidebarPinDropPosition::kInside));
++  const auto dormant_preview = PreviewSidebarPinMove(dormant, dormant_intent);
++  ASSERT_TRUE(dormant_preview);
++  ASSERT_EQ(2u, dormant_preview->size());
++  EXPECT_EQ(Key("top"), (*dormant_preview)[0].key);
++  EXPECT_EQ(Key("outer"), (*dormant_preview)[1].key);
++
++  HeliumSidebarPinProjection::LiveBindings bindings = {{"first", 70},
++                                                       {"tail", 71}};
++  HeliumSidebarPinProjection live("space-a", PinTree(true), bindings,
++                                  Key("tail"));
++  const SidebarPinMoveIntent live_intent = ResolveSidebarPinDrop(
++      live, Key("tail"), Drop("outer", SidebarPinDropPosition::kInside));
++  const auto live_preview = PreviewSidebarPinMove(live, live_intent);
++  ASSERT_TRUE(live_preview);
++  ASSERT_EQ(3u, live_preview->size());
++  EXPECT_EQ(Key("top"), (*live_preview)[0].key);
++  EXPECT_EQ(Key("outer"), (*live_preview)[1].key);
++  EXPECT_EQ(Key("tail"), (*live_preview)[2].key);
++  EXPECT_EQ(1u, (*live_preview)[2].depth);
++  EXPECT_EQ(std::optional(Key("outer")), (*live_preview)[2].parent);
++  EXPECT_EQ(71, (*live_preview)[2].live_tab_handle);
++  EXPECT_TRUE((*live_preview)[2].selected);
++  EXPECT_EQ(u"Pin", (*live_preview)[2].title);
++  EXPECT_EQ(GURL("https://pin.test/"), (*live_preview)[2].url);
++}
++
++TEST(HeliumSidebarPinProjectionTest, PreviewDefinesNoOpAndFailureResults) {
++  HeliumSidebarPinProjection projection("space-a", PinTree());
++  const SidebarPinMoveIntent no_op = ResolveSidebarPinDrop(
++      projection, Key("top"), Drop("outer", SidebarPinDropPosition::kBefore));
++  const auto no_op_preview = PreviewSidebarPinMove(projection, no_op);
++  ASSERT_TRUE(no_op_preview);
++  EXPECT_EQ(projection.rows(), *no_op_preview);
++
++  const SidebarPinMoveIntent cancel =
++      ResolveSidebarPinDrop(projection, Key("top"), std::nullopt);
++  EXPECT_FALSE(PreviewSidebarPinMove(projection, cancel));
++  EXPECT_FALSE(PreviewSidebarPinMove(
++      projection, {.result = SidebarPinMoveIntent::Result::kInvalid,
++                   .source = Key("top")}));
++}
++
++TEST(HeliumSidebarPinProjectionTest, RejectsDuplicateIdsAcrossFolderLevels) {
++  PersistentNodes children;
++  children.push_back(Pin("duplicate"));
++  PersistentNodes pins;
++  pins.push_back(Pin("duplicate"));
++  pins.push_back(Folder("folder", std::move(children)));
++  HeliumSidebarPinProjection projection("space-a", pins);
++
++  EXPECT_FALSE(projection.valid());
++  EXPECT_TRUE(projection.rows().empty());
++  EXPECT_EQ(nullptr, projection.FindVisibleRow(Key("duplicate")));
++  EXPECT_EQ(
++      SidebarPinMoveIntent::Result::kInvalid,
++      ResolveSidebarPinDrop(projection, Key("duplicate"), std::nullopt).result);
++  EXPECT_EQ(
++      SidebarPinMoveIntent::Result::kInvalid,
++      ResolveSidebarPinDrop(projection, Key("duplicate"),
++                            Drop("folder", SidebarPinDropPosition::kInside))
++          .result);
++}
++
++TEST(HeliumSidebarPinProjectionTest, RejectsBlankQualifiedIdentity) {
++  PersistentNodes blank_node;
++  blank_node.push_back(Pin(""));
++  HeliumSidebarPinProjection invalid_node("space-a", blank_node);
++  HeliumSidebarPinProjection invalid_space("", PinTree());
++  HeliumSidebarPinProjection foreign_active("space-a", PinTree(), {},
++                                            Key("deep", "space-b"));
++  HeliumSidebarPinProjection missing_active("space-a", PinTree(), {},
++                                            Key("missing"));
++
++  EXPECT_FALSE(invalid_node.valid());
++  EXPECT_TRUE(invalid_node.rows().empty());
++  EXPECT_FALSE(invalid_space.valid());
++  EXPECT_TRUE(invalid_space.rows().empty());
++  EXPECT_EQ(nullptr, invalid_space.FindVisibleRow(Key("top", "")));
++  EXPECT_FALSE(foreign_active.valid());
++  EXPECT_TRUE(foreign_active.rows().empty());
++  EXPECT_FALSE(missing_active.valid());
++  EXPECT_TRUE(missing_active.rows().empty());
++}
++
++TEST(HeliumSidebarPinProjectionTest, SplitIdentitySurvivesDragPreview) {
++  auto split = Pin("split");
++  std::get<PersistentLink>(split.data).split = PersistentSplit{
++      .second_url = GURL("https://second.test/"), .second_title = u"Second"};
++  PersistentNodes pins{std::move(split), Pin("plain")};
++  HeliumSidebarPinProjection projection("space-a", pins);
++  ASSERT_TRUE(projection.valid());
++  ASSERT_EQ(2u, projection.rows().size());
++  EXPECT_TRUE(projection.rows()[0].split);
++  EXPECT_EQ(u"Pin / Second", projection.rows()[0].title);
++  EXPECT_FALSE(projection.rows()[1].split);
++  const auto intent = ResolveSidebarPinDrop(
++      projection, Key("split"), Drop("plain", SidebarPinDropPosition::kAfter));
++  const auto preview = PreviewSidebarPinMove(projection, intent);
++  ASSERT_TRUE(preview);
++  ASSERT_EQ(2u, preview->size());
++  EXPECT_FALSE(preview->front().split);
++  EXPECT_TRUE(preview->back().split);
++  EXPECT_EQ(Key("split"), preview->back().key);
++}
++
++}  // namespace
++}  // namespace helium
+diff --git a/chrome/browser/ui/helium/helium_space.cc b/chrome/browser/ui/helium/helium_space.cc
+index 79ba5eb..0d37986 100644
+--- a/chrome/browser/ui/helium/helium_space.cc
++++ b/chrome/browser/ui/helium/helium_space.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/helium/helium_space.h"
+ 
++#include <utility>
++
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -18,18 +20,13 @@
+ #include "url/gurl.h"
+ 
+ namespace helium {
+-
+ namespace {
+ 
+-constexpr char kIdKey[] = "id";
+-constexpr char kNameKey[] = "name";
+-
+ base::DictValue* FindSpaceRecord(base::ListValue& records,
+-                                 const std::string& id) {
++                                 std::string_view id) {
+   for (base::Value& value : records) {
+     base::DictValue* record = value.GetIfDict();
+-    const std::string* record_id =
+-        record ? record->FindString(kIdKey) : nullptr;
++    const std::string* record_id = record ? record->FindString("id") : nullptr;
+     if (record_id && *record_id == id) {
+       return record;
+     }
+@@ -39,8 +36,16 @@ base::DictValue* FindSpaceRecord(base::ListValue& records,
+ 
+ }  // namespace
+ 
+-HeliumSpace::HeliumSpace(Profile* profile, std::string id, std::u16string name)
+-    : profile_(profile), id_(std::move(id)), name_(std::move(name)) {}
++HeliumSpace::HeliumSpace(Profile* profile,
++                         std::string id,
++                         std::u16string name,
++                         std::string source_profile,
++                         PersistentNodes pins)
++    : profile_(profile),
++      id_(std::move(id)),
++      name_(std::move(name)),
++      source_profile_(std::move(source_profile)),
++      pins_(std::move(pins)) {}
+ 
+ HeliumSpace::~HeliumSpace() = default;
+ 
+@@ -48,7 +53,63 @@ void HeliumSpace::SetName(std::u16string name) {
+   name_ = name.empty() ? u"Space" : std::move(name);
+   ScopedListPrefUpdate update(profile_->GetPrefs(), kHeliumSpacesPref);
+   if (base::DictValue* record = FindSpaceRecord(update.Get(), id_)) {
+-    record->Set(kNameKey, base::UTF16ToUTF8(name_));
++    record->Set("name", base::UTF16ToUTF8(name_));
++  }
++}
++
++void HeliumSpace::SetPins(PersistentNodes pins) {
++  pins_ = std::move(pins);
++  PersistPins();
++}
++
++void HeliumSpace::AppendPin(PersistentLink pin) {
++  pins_.push_back(PersistentNode{.data = std::move(pin)});
++  PersistPins();
++}
++
++bool HeliumSpace::UpdatePinHome(std::string_view id,
++                                GURL url,
++                                std::u16string title) {
++  if (!PersistentItemCodec::UpdateLinkHome(pins_, id, std::move(url),
++                                           std::move(title))) {
++    return false;
++  }
++  PersistPins();
++  return true;
++}
++
++bool HeliumSpace::RemovePin(std::string_view id) {
++  if (!PersistentItemCodec::RemoveNode(pins_, id)) {
++    return false;
++  }
++  PersistPins();
++  return true;
++}
++
++bool HeliumSpace::MovePin(std::string_view id,
++                          std::string_view parent_id,
++                          std::string_view before_id) {
++  if (!PersistentItemCodec::MoveNode(pins_, id, parent_id, before_id)) {
++    return false;
++  }
++  PersistPins();
++  return true;
++}
++
++bool HeliumSpace::ToggleFolderCollapsed(std::string_view folder_id) {
++  PersistentFolder* folder = PersistentItemCodec::FindFolder(pins_, folder_id);
++  if (!folder) {
++    return false;
++  }
++  folder->collapsed = !folder->collapsed;
++  PersistPins();
++  return true;
++}
++
++void HeliumSpace::PersistPins() {
++  ScopedListPrefUpdate update(profile_->GetPrefs(), kHeliumSpacesPref);
++  if (base::DictValue* record = FindSpaceRecord(update.Get(), id_)) {
++    record->Set("pins", PersistentItemCodec::Encode(pins_));
+   }
+ }
+ 
+diff --git a/chrome/browser/ui/helium/helium_space.h b/chrome/browser/ui/helium/helium_space.h
+index 00b6744..22b6c69 100644
+--- a/chrome/browser/ui/helium/helium_space.h
++++ b/chrome/browser/ui/helium/helium_space.h
+@@ -6,38 +6,61 @@
+ #define CHROME_BROWSER_UI_HELIUM_HELIUM_SPACE_H_
+ 
+ #include <string>
++#include <string_view>
++#include <utility>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "chrome/browser/ui/helium/helium_persistent_item_model.h"
++
+ class BrowserWindowInterface;
+ class Profile;
+ 
+ namespace helium {
+ 
+-// User-facing browsing context within a Chromium Profile.
++// A Space owns only durable sidebar data and window identity. Live tabs are
++// optional, ordinary browser tabs managed by HeliumSpaceService.
+ class HeliumSpace {
+  public:
+-  HeliumSpace(Profile* profile, std::string id, std::u16string name);
++  HeliumSpace(Profile* profile,
++              std::string id,
++              std::u16string name,
++              std::string source_profile = {},
++              PersistentNodes pins = {});
+   HeliumSpace(const HeliumSpace&) = delete;
+   HeliumSpace& operator=(const HeliumSpace&) = delete;
+   ~HeliumSpace();
+ 
+   Profile* profile() const { return profile_; }
+-
+   const std::string& id() const { return id_; }
+   const std::u16string& name() const { return name_; }
++  const std::string& source_profile() const { return source_profile_; }
++  const PersistentNodes& pins() const { return pins_; }
+ 
+   void SetName(std::u16string name);
++  void SetPins(PersistentNodes pins);
++  void AppendPin(PersistentLink pin);
++  bool UpdatePinHome(std::string_view id, GURL url, std::u16string title);
++  bool RemovePin(std::string_view id);
++  bool MovePin(std::string_view id,
++               std::string_view parent_id,
++               std::string_view before_id);
++  bool ToggleFolderCollapsed(std::string_view folder_id);
+ 
+-  // Primary TYPE_NORMAL tabbed window for this Space, if any.
+   BrowserWindowInterface* GetPrimaryBrowser() const;
+-
+-  // Activate the primary window, or create one when missing.
+   BrowserWindowInterface* ActivateOrCreatePrimaryWindow();
+ 
+  private:
++  friend class HeliumSpaceService;
++
++  // The service publishes both trees in one preference write during a move.
++  void SetPinsWithoutPersist(PersistentNodes pins) { pins_ = std::move(pins); }
++  void PersistPins();
++
+   raw_ptr<Profile> profile_;
+   std::string id_;
+   std::u16string name_;
++  std::string source_profile_;
++  PersistentNodes pins_;
+ };
+ 
+ }  // namespace helium
+diff --git a/chrome/common/pref_names.h b/chrome/common/pref_names.h
+index 0d66d08..9693905 100644
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -978,7 +978,8 @@ inline constexpr char kPartitionPerHostZoomLevels[] =
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ inline constexpr char kPinnedTabs[] = "pinned_tabs";
+-// Legacy single-Space identity retained for migration into helium.spaces.
++inline constexpr char kHeliumPins[] = "helium.pins";
++// Legacy single-Space identity retained for migration into `helium.spaces`.
+ inline constexpr char kHeliumSpaceId[] = "helium.space.id";
+ inline constexpr char kHeliumSpaceName[] = "helium.space.name";
+ 
+--- a/chrome/browser/ui/helium/BUILD.gn
++++ b/chrome/browser/ui/helium/BUILD.gn
+@@ -41,3 +41,30 @@
+     "//testing/gtest:gtest_main",
+   ]
+ }
++
++source_set("arcium_pin_model") {
++  sources = [
++    "helium_persistent_item_model.cc",
++    "helium_persistent_item_model.h",
++    "helium_sidebar_pin_projection.cc",
++    "helium_sidebar_pin_projection.h",
++  ]
++  public_deps = [
++    "//base",
++    "//url",
++  ]
++  deps = [ "//net" ]
++}
++
++executable("arcium_pin_model_tests") {
++  testonly = true
++  sources = [
++    "helium_persistent_item_model_unittest.cc",
++    "helium_sidebar_pin_projection_unittest.cc",
++  ]
++  deps = [
++    ":arcium_pin_model",
++    "//testing/gtest",
++    "//testing/gtest:gtest_main",
++  ]
++}
+--- a/chrome/browser/ui/helium/helium_space_service.cc
++++ b/chrome/browser/ui/helium/helium_space_service.cc
+@@ -3,6 +3,10 @@
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/helium/helium_space_service.h"
++
++#include <optional>
++#include <set>
++#include <utility>
+ 
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/uuid.h"
+@@ -33,19 +37,46 @@
+ void HeliumSpaceService::LoadSpaces() {
+   constexpr char kIdKey[] = "id";
+   constexpr char kNameKey[] = "name";
+-  for (const base::Value& value :
+-       profile_->GetPrefs()->GetList(kHeliumSpacesPref)) {
+-    const base::DictValue* record = value.GetIfDict();
++  const auto& records = profile_->GetPrefs()->GetList(kHeliumSpacesPref);
++  std::optional<base::ListValue> migrated_records;
++  std::set<std::string> loaded;
++  for (size_t index = 0; index < records.size(); ++index) {
++    const auto* record = records[index].GetIfDict();
+     if (!record) {
+       continue;
+     }
+     const std::string* id = record->FindString(kIdKey);
+     const std::string* name = record->FindString(kNameKey);
+-    if (!id || id->empty()) {
++    if (!id || id->empty() || !loaded.insert(*id).second) {
+       continue;
+     }
++    const auto* source = record->FindString("source_profile");
++    std::string source_profile = source ? *source : std::string();
++    PersistentNodes pins;
++    if (const auto* encoded = record->FindList("pins")) {
++      auto decoded =
++          PersistentItemCodec::Decode(*encoded, /*allow_folders=*/true);
++      if (!decoded) {
++        decoded = PersistentItemCodec::DecodeLegacySpacePins(
++            *encoded, source_profile, *id);
++        if (decoded) {
++          if (!migrated_records) {
++            migrated_records.emplace(records.Clone());
++          }
++          (*migrated_records)[index].GetDict().Set(
++              "pins", PersistentItemCodec::Encode(*decoded));
++        }
++      }
++      if (decoded) {
++        pins = std::move(*decoded);
++      }
++    }
+     spaces_.push_back(std::make_unique<HeliumSpace>(
+-        profile_, *id, name ? base::UTF8ToUTF16(*name) : u"Space"));
++        profile_, *id, name ? base::UTF8ToUTF16(*name) : u"Space",
++        std::move(source_profile), std::move(pins)));
++  }
++  if (migrated_records) {
++    profile_->GetPrefs()->SetList(kHeliumSpacesPref, std::move(*migrated_records));
+   }
+ }
+ 
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -129,6 +129,7 @@
+       "//base",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/ui/browser_window",
++      "//chrome/browser/ui/helium:arcium_pin_model",
+       "//components/keyed_service/core",
+       "//content/public/browser",
+     ]

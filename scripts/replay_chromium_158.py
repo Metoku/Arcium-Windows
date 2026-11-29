@@ -17,6 +17,14 @@ ARCIUM = "ea530f4818599a12754b77daaea8e593feb0b443"
 
 PINS = "arcium-pins.patch"
 PINS_DRAG = "arcium-pins-drag.patch"
+PINS_STORAGE = "arcium-pins-storage.patch"
+PINS_CHECKPOINTS = (PINS_DRAG, PINS_STORAGE)
+# The storage checkpoint wires the model into startup. The full Pins patch
+# still needs to port the rest of the service and browser build graph.
+PINS_PARTLY_MIGRATED = {
+    "chrome/browser/ui/BUILD.gn",
+    "chrome/browser/ui/helium/helium_space_service.cc",
+}
 OLD_LAYOUT = "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_layout.cc"
 VERTICAL_LAYOUT = OLD_LAYOUT.replace("_view_layout.cc", "_view_vertical_layout.cc")
 
@@ -29,21 +37,23 @@ def feature_patches(arcium, through, work):
             continue
         port = ports / original.name
         if original.name == PINS and not port.exists():
-            drag = ports / PINS_DRAG
-            if through == PINS_DRAG:
-                return personal + [drag]
-            # Replace only the rebased sections. Preserve every other upstream
-            # Pins section so a full replay still reports outstanding conflicts.
+            checkpoints = []
+            for name in PINS_CHECKPOINTS:
+                checkpoint = ports / name
+                checkpoints.append(checkpoint)
+                if through == name:
+                    return personal + checkpoints
+            # Keep partial patches in order. The model target extends the GN
+            # file modified by the drag checkpoint.
             touched, _ = discover_patch_paths([original])
-            covered, _ = discover_patch_paths([drag])
+            covered, _ = discover_patch_paths(checkpoints)
             if OLD_LAYOUT not in touched or VERTICAL_LAYOUT not in covered:
                 raise ValueError("Missing Pins vertical layout migration")
-            remaining = touched - covered - {OLD_LAYOUT}
+            remaining = touched - (covered - PINS_PARTLY_MIGRATED) - {OLD_LAYOUT}
             port = work / PINS
-            port.write_text(
-                drag.read_text(encoding="utf-8") +
-                select_patch_sections(original.read_text(encoding="utf-8"), remaining),
-                encoding="utf-8")
+            port.write_text(select_patch_sections(
+                original.read_text(encoding="utf-8"), remaining), encoding="utf-8")
+            personal.extend(checkpoints)
         personal.append(port if port.is_file() else original)
         if original.name == through:
             return personal
@@ -86,10 +96,12 @@ def replay(helium, arcium, through, windows=None):
                                         text=True, encoding="utf-8", capture_output=True)
                 if result.returncode:
                     raise RuntimeError(f"{patch.name}:\n{result.stderr}")
-    if through == PINS_DRAG:
-        print(f"Replayed {len(personal) - 1} Arcium patches plus the Pins drag sections on {ENGINE}")
+    if through in PINS_CHECKPOINTS:
+        count = PINS_CHECKPOINTS.index(through) + 1
+        print(f"Replayed {len(personal) - count} Arcium patches plus {count} "
+              f"Pins checkpoints through {through} on {ENGINE}")
     else:
-        print(f"Replayed {len(personal)} Arcium patches through {through} on {ENGINE}")
+        print(f"Replayed Arcium patches through {through} on {ENGINE}")
     if windows is not None:
         platform_targets, _ = discover_patch_paths(platform)
         print(f"Applied Helium Windows patch sections for "
@@ -102,6 +114,6 @@ if __name__ == "__main__":
     parser.add_argument("--arcium", type=Path, required=True)
     parser.add_argument("--windows", type=Path,
                         help="Also check Helium Windows patches on the selected files")
-    parser.add_argument("--through", default=PINS_DRAG)
+    parser.add_argument("--through", default=PINS_STORAGE)
     args = parser.parse_args()
     replay(args.helium.resolve(), args.arcium.resolve(), args.through, args.windows)
