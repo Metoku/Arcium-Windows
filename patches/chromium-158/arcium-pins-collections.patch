@@ -1,0 +1,1436 @@
+diff --git a/chrome/browser/ui/tabs/tab_menu_model.cc b/chrome/browser/ui/tabs/tab_menu_model.cc
+index bb702c5..1be1d78 100644
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
+ #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_sub_menu_model.h"
+@@ -537,17 +538,47 @@ void TabMenuModel::Build(int index) {
+                                     : IDS_TAB_CXMENU_COPY_URLS);
+ 
+   AddSeparator(ui::NORMAL_SEPARATOR);
+-  bool will_pin = tab_strip_->WillContextMenuPin(index);
++  const bool favorites_and_pins_enabled =
++      helium::IsHeliumFavoritesAndPinsEnabled();
++  const bool will_favorite = tab_strip_->UsesFavoriteCommand(index)
++                                 ? !helium::IsFavoriteTab(tab_interface_.get())
++                                 : tab_strip_->WillContextMenuPin(index);
+   AddItemWithStringId(
+       TabStripModel::CommandTogglePinned,
+-      will_pin ? IDS_TAB_CXMENU_PIN_TAB : IDS_TAB_CXMENU_UNPIN_TAB);
++      will_favorite ? IDS_TAB_CXMENU_PIN_TAB : IDS_TAB_CXMENU_UNPIN_TAB);
++
++  if (favorites_and_pins_enabled && tab_interface_) {
++    if (helium::IsPinTab(tab_interface_.get())) {
++      AddSeparator(ui::NORMAL_SEPARATOR);
++      AddItemWithStringId(TabStripModel::CommandNewPinFolder,
++                          IDS_TAB_CXMENU_NEW_PIN_FOLDER);
++      AddItemWithStringId(TabStripModel::CommandResetPinHome,
++                          IDS_TAB_CXMENU_RESET_PIN_HOME);
++      AddItemWithStringId(TabStripModel::CommandReplacePinHome,
++                          IDS_TAB_CXMENU_REPLACE_PIN_HOME);
++      AddItemWithStringId(TabStripModel::CommandRemovePin,
++                          IDS_TAB_CXMENU_REMOVE_PIN);
++    } else if (helium::IsFavoriteTab(tab_interface_.get())) {
++      AddSeparator(ui::NORMAL_SEPARATOR);
++      AddItemWithStringId(TabStripModel::CommandResetPinHome,
++                          IDS_TAB_CXMENU_RESET_PIN_HOME);
++      AddItemWithStringId(TabStripModel::CommandReplacePinHome,
++                          IDS_TAB_CXMENU_REPLACE_PIN_HOME);
++    } else if (helium::CanMakePin(tab_interface_.get())) {
++      AddSeparator(ui::NORMAL_SEPARATOR);
++      AddItemWithStringId(TabStripModel::CommandMakePin,
++                          tab_interface_->IsSplit() ? IDS_SPLIT_VIEW_PIN_ACTION_2_IPH
++                                                    : IDS_TAB_CXMENU_MAKE_PIN);
++    }
++  }
+ 
+   if (features::IsMenuSimplificationEnabled()) {
+     SetIconForCommandId(
+         TabStripModel::CommandTogglePinned,
+         ui::ImageModel::FromVectorIcon(
+-            will_pin ? features::IsRoundedIconsEnabled() ? views::kKeepIcon
+-                                                         : views::kPinOldIcon
++            will_favorite
++                ? features::IsRoundedIconsEnabled() ? views::kKeepIcon
++                                                    : views::kPinOldIcon
+             : features::IsRoundedIconsEnabled() ? views::kKeepFilledIcon
+                                                 : views::kUnpinOldIcon,
+             ui::kColorMenuIcon, ui::SimpleMenuModel::kDefaultIconSize));
+diff --git a/chrome/browser/ui/tabs/tab_strip_model.cc b/chrome/browser/ui/tabs/tab_strip_model.cc
+index 63881cd..836aea9 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -36,6 +36,8 @@
+ #include "base/notimplemented.h"
+ #include "base/notreached.h"
+ #include "base/observer_list.h"
++#include "base/supports_user_data.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/trace_event/common/trace_event_common.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/types/pass_key.h"
+@@ -60,6 +62,8 @@
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/helium/helium_favorites_and_pins.h"
++#include "chrome/browser/ui/helium/helium_persistent_item_model.h"
+ #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_bubble.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
+@@ -110,6 +114,8 @@
+ #include "components/split_tabs/split_tab_visual_data.h"
+ #include "components/tab_groups/tab_group_id.h"
+ #include "components/tab_groups/tab_group_visual_data.h"
++#include "components/tabs/public/folder_tab_collection.h"
++#include "components/tabs/public/pin_tab_collection.h"
+ #include "components/tabs/public/pinned_tab_collection.h"
+ #include "components/tabs/public/split_tab_collection.h"
+ #include "components/tabs/public/split_tab_data.h"
+@@ -146,6 +152,67 @@ namespace {
+ 
+ TabGroupModelFactory* factory_instance = nullptr;
+ 
++const char kSavedSplitCompanionKey = 0;
++
++class SavedSplitCompanionData : public base::SupportsUserData::Data {};
++
++bool IsSavedSplitCompanion(const tabs::TabInterface* tab) {
++  return tab->GetContents()->GetUserData(&kSavedSplitCompanionKey) != nullptr;
++}
++
++void MarkSavedSplitCompanion(tabs::TabInterface* tab) {
++  tab->GetContents()->SetUserData(&kSavedSplitCompanionKey,
++                                  std::make_unique<SavedSplitCompanionData>());
++}
++
++void ClearSavedSplitCompanion(tabs::TabInterface* tab) {
++  tab->GetContents()->RemoveUserData(&kSavedSplitCompanionKey);
++}
++
++const tabs::TabCollection* GetSavedSplitParent(const tabs::TabInterface* tab) {
++  if (!tab || !helium::IsPersistentItemTab(tab)) {
++    return nullptr;
++  }
++  const tabs::TabCollection* parent = tab->GetParentCollection();
++  if (parent && parent->type() == tabs::TabCollection::Type::SPLIT) {
++    parent = parent->GetParentCollection();
++  }
++  if (parent && (parent->type() == tabs::TabCollection::Type::PIN ||
++                 parent->type() == tabs::TabCollection::Type::FOLDER ||
++                 parent->type() == tabs::TabCollection::Type::PINNED)) {
++    return parent;
++  }
++  return nullptr;
++}
++
++tabs::TabInterface* FindSavedSplitSource(
++    base::span<tabs::TabInterface* const> tabs) {
++  for (tabs::TabInterface* tab : tabs) {
++    if (GetSavedSplitParent(tab)) {
++      return tab;
++    }
++  }
++  return nullptr;
++}
++
++bool CanPreserveSavedSplitParent(base::span<tabs::TabInterface* const> tabs) {
++  tabs::TabInterface* saved_source = FindSavedSplitSource(tabs);
++  if (!saved_source) {
++    return true;
++  }
++  const tabs::TabCollection* parent = GetSavedSplitParent(saved_source);
++  return std::ranges::all_of(tabs, [parent,
++                                    saved_source](tabs::TabInterface* tab) {
++    if (helium::IsPersistentItemTab(tab) &&
++        !helium::AreTabsInSamePersistentItem(tab, saved_source)) {
++      return false;
++    }
++    return (!helium::IsPersistentItemTab(tab) &&
++            !helium::IsAnchoredPinnedTab(tab)) ||
++           tab->GetParentCollection() == parent;
++  });
++}
++
+ // Works similarly to base::AutoReset but checks for access from the wrong
+ // thread as well as ensuring that the previous value of the re-entrancy guard
+ // variable was false.
+@@ -1147,6 +1214,63 @@ int TabStripModel::MoveWebContentsAt(
+   return to_position;
+ }
+ 
++int TabStripModel::CompletePinCollectionMove(tabs::TabInterface* tab,
++                                             int initial_index,
++                                             size_t final_index,
++                                             TabStripSelectionChange& selection) {
++  const int final_index_as_int = base::checked_cast<int>(final_index);
++  UpdateSelectionModelForMove(initial_index, final_index_as_int,
++                              /*select_after_move=*/false);
++  CompleteModelUpdateTransaction();
++
++  selection.new_model = selection_model().GetListSelectionModel();
++  selection.new_tab = GetActiveTab();
++  selection.new_contents = GetActiveWebContents();
++  SendMoveNotificationForTab(initial_index, final_index_as_int, tab, selection);
++  return final_index_as_int;
++}
++
++int TabStripModel::MoveTabToPin(tabs::TabInterface* tab, size_t direct_index) {
++  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
++  const int initial_index = GetIndexOfTab(tab);
++  CHECK(ContainsIndex(initial_index));
++  CHECK(!tab->IsSplit());
++  CHECK(!tab->GetGroup().has_value());
++  TabStripSelectionChange selection(GetActiveTab(),
++                                    selection_model().GetListSelectionModel());
++  FixOpeners(initial_index);
++  return CompletePinCollectionMove(
++      tab, initial_index, contents_data_->MoveTabToPin(tab, direct_index),
++      selection);
++}
++
++int TabStripModel::MoveTabToPinCollection(tabs::TabInterface* tab,
++                                          tabs::TabCollection* parent,
++                                          size_t direct_index) {
++  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
++  const int initial_index = GetIndexOfTab(tab);
++  CHECK(ContainsIndex(initial_index));
++  CHECK(!tab->IsSplit());
++  CHECK(!tab->GetGroup().has_value());
++  TabStripSelectionChange selection(GetActiveTab(),
++                                    selection_model().GetListSelectionModel());
++  FixOpeners(initial_index);
++  return CompletePinCollectionMove(
++      tab, initial_index,
++      contents_data_->MoveTabToCollection(tab, parent, direct_index), selection);
++}
++
++int TabStripModel::MoveTabFromPin(tabs::TabInterface* tab) {
++  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
++  const int initial_index = GetIndexOfTab(tab);
++  CHECK(ContainsIndex(initial_index));
++  TabStripSelectionChange selection(GetActiveTab(),
++                                    selection_model().GetListSelectionModel());
++  FixOpeners(initial_index);
++  return CompletePinCollectionMove(tab, initial_index,
++                                   contents_data_->MoveTabFromPin(tab), selection);
++}
++
+ void TabStripModel::MoveSelectedTabsTo(
+     int index,
+     std::optional<tab_groups::TabGroupId> into_group) {
+@@ -1522,9 +1646,10 @@ void TabStripModel::SetTabBlocked(int index, bool blocked) {
+ }
+ 
+ int TabStripModel::SetTabPinned(int index, bool pinned) {
+-  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
+   CHECK(ContainsIndex(index));
+ 
++  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
++
+   if (IsTabPinned(index) == pinned) {
+     return index;
+   }
+@@ -1614,6 +1739,10 @@ int TabStripModel::IndexOfFirstNonPinnedTab() const {
+   return contents_data_->IndexOfFirstNonPinnedTab();
+ }
+ 
++int TabStripModel::IndexOfFirstUnpinnedTab() const {
++  return contents_data_->IndexOfFirstUnpinnedTab();
++}
++
+ void TabStripModel::ExtendSelectionTo(int index) {
+   CHECK(ContainsIndex(index));
+   tabs::TabStripModelSelectionState new_model = selection_model_;
+@@ -2108,13 +2237,14 @@ split_tabs::SplitTabId TabStripModel::AddToNewSplit(
+   std::ranges::sort(indices);
+   CHECK(std::ranges::adjacent_find(indices) == indices.end());
+ 
+-  split_tabs::RecordSplitTabCreated(source, visual_data.split_layout());
+-
+   split_tabs::SplitTabId split_id = split_tabs::SplitTabId::GenerateNew();
+ 
+   AddToSplitImpl(split_id, indices, pivot_index, visual_data,
+                  SplitTabChange::SplitTabAddReason::kNewSplitTabAdded);
+-  split_tabs::LogSplitViewCreatedUKM(this, split_id);
++  if (ContainsSplit(split_id)) {
++    split_tabs::RecordSplitTabCreated(source, visual_data.split_layout());
++    split_tabs::LogSplitViewCreatedUKM(this, split_id);
++  }
+ 
+   if (auto* const user_ed = BrowserUserEducationInterface::From(
+           delegate_->GetBrowserWindowInterface());
+@@ -2803,6 +2933,15 @@ bool TabStripModel::IsContextMenuCommandEnabled(
+   }
+   tabs::TabHandle context_tab = GetTabAtIndex(context_index)->GetHandle();
+ 
++  const auto selection_contains_anchored_tab = [this, context_index]() {
++    for (int index : GetIndicesForCommand(context_index)) {
++      if (helium::IsAnchoredPinnedTab(GetTabAtIndex(index))) {
++        return true;
++      }
++    }
++    return false;
++  };
++
+   switch (command_id) {
+     case CommandNewTabToRight:
+     case CommandCloseTab:
+@@ -2855,8 +2994,21 @@ bool TabStripModel::IsContextMenuCommandEnabled(
+     case CommandTogglePinned:
+       return true;
+ 
++    case CommandMakePin:
++      return helium::CanMakePin(GetTabAtIndex(context_index));
++
++    case CommandResetPinHome:
++    case CommandReplacePinHome:
++      return helium::IsAnchoredPinnedTab(GetTabAtIndex(context_index));
++
++    case CommandRemovePin:
++      return helium::IsPinTab(GetTabAtIndex(context_index));
++
++    case CommandNewPinFolder:
++      return helium::IsPinTab(GetTabAtIndex(context_index));
++
+     case CommandToggleGrouped:
+-      return SupportsTabGroups();
++      return SupportsTabGroups() && !selection_contains_anchored_tab();
+ 
+     case CommandSendTabToSelf:
+       return true;
+@@ -2867,12 +3019,42 @@ bool TabStripModel::IsContextMenuCommandEnabled(
+     case CommandAddToNewGroup:
+     case CommandAddToNewGroupFromMenuItem:
+     case CommandAddToExistingGroup:
+-      return SupportsTabGroups();
++      return SupportsTabGroups() && !selection_contains_anchored_tab();
++
++    case CommandAddToSplit: {
++      if (GetActiveTab()->IsSplit()) {
++        return false;
++      }
++      if (!selection_contains_anchored_tab() &&
++          !GetSavedSplitParent(GetActiveTab())) {
++        return true;
++      }
++      std::vector<int> indices = GetIndicesForCommand(context_index);
++      std::erase(indices, active_index());
++      if (indices.size() > 1u) {
++        return false;
++      }
++      std::vector<tabs::TabInterface*> tabs = {GetActiveTab()};
++      for (int index : indices) {
++        tabs.push_back(GetTabAtIndex(index));
++      }
++      return FindSavedSplitSource(tabs) &&
++             std::ranges::none_of(
++                 tabs,
++                 [](tabs::TabInterface* tab) { return tab->IsSplit(); }) &&
++             CanPreserveSavedSplitParent(tabs);
++    }
+ 
+-    case CommandAddToSplit:
+     case CommandSwapWithActiveSplit:
++      if (GetActiveTab()->IsSplit() &&
++          FindSavedSplitSource(
++              GetSplitData(GetActiveTab()->GetSplit().value())->ListTabs())) {
++        return false;
++      }
++      return !selection_contains_anchored_tab();
++
+     case CommandArrangeSplit:
+-      return true;
++      return !selection_contains_anchored_tab();
+ 
+     case CommandRemoveFromGroup:
+       return SupportsTabGroups();
+@@ -3119,7 +3301,66 @@ void TabStripModel::ExecuteContextMenuCommand(int context_index,
+       break;
+     }
+ 
++    case CommandMakePin:
++      helium::MakePin(GetTabAtIndex(context_index));
++      break;
++
++    case CommandResetPinHome:
++      helium::ReturnAnchoredPinnedTabHome(GetTabAtIndex(context_index));
++      break;
++
++    case CommandReplacePinHome:
++      helium::ReplaceAnchoredPinnedTabHome(GetTabAtIndex(context_index));
++      break;
++
++    case CommandRemovePin:
++      helium::RemoveAnchoredPinnedTab(GetTabAtIndex(context_index));
++      break;
++
++    case CommandNewPinFolder: {
++      tabs::TabInterface* tab = GetTabAtIndex(context_index);
++      if (helium::IsHeliumFavoritesAndPinsEnabled()) {
++        helium::CreatePinFolder(tab);
++        break;
++      }
++      if (auto* strip = static_cast<tabs::TabStripCollection*>(
++              const_cast<tabs::TabCollection*>(Root()))) {
++        tabs::TabCollection* parent =
++            static_cast<tabs::TabCollection*>(strip->pin_collection());
++        // Nest under the tab's current folder when possible.
++        tabs::TabCollection* tab_parent =
++            const_cast<tabs::TabCollection*>(tab->GetParentCollection());
++        if (tab_parent &&
++            tab_parent->type() == tabs::TabCollection::Type::FOLDER) {
++          parent = tab_parent;
++        }
++        tabs::FolderTabCollection* folder = strip->FindOrCreateFolder(
++            parent, u"Folder", /*collapsed=*/false);
++        if (folder && strip->IsPinTab(tab)) {
++          strip->MoveTabToCollection(tab, folder);
++        }
++      }
++      break;
++    }
++
+     case CommandTogglePinned: {
++      if (UsesFavoriteCommand(context_index)) {
++        // A conversion can reorder the selection or close a split companion.
++        const bool remove_favorites = helium::IsFavoriteTab(context_tab.Get());
++        for (tabs::TabHandle handle : GetTabsForCommand(context_tab)) {
++          auto* tab = handle.Get();
++          if (!tab || GetIndexOfTab(tab) == kNoTab) {
++            continue;
++          }
++          if (remove_favorites && helium::IsFavoriteTab(tab)) {
++            helium::RemoveAnchoredPinnedTab(tab);
++          } else if (!remove_favorites && helium::CanMakeFavorite(tab)) {
++            helium::MakeFavorite(tab);
++          }
++        }
++        break;
++      }
++
+       base::UmaHistogramCounts1000(
+           "Tab.ContextMenu.TogglePinned.SelectedTabsCount",
+           selection_model_.size());
+@@ -3772,6 +4013,15 @@ bool TabStripModel::WillContextMenuMuteSites(int index) {
+   return !AreAllSitesMuted(*this, GetIndicesForCommand(index));
+ }
+ 
++bool TabStripModel::UsesFavoriteCommand(int index) const {
++  if (!helium::IsHeliumFavoritesAndPinsEnabled()) {
++    return false;
++  }
++  auto* tab = GetTabAtIndex(index);
++  return helium::IsFavoriteTab(tab) ||
++         (!tab->IsPinned() && helium::CanMakeFavorite(tab));
++}
++
+ bool TabStripModel::WillContextMenuPin(int index) {
+   std::vector<int> indices = GetIndicesForCommand(index);
+   // If all tabs are pinned, then we unpin, otherwise we pin.
+@@ -4031,13 +4281,15 @@ bool TabStripModel::ShouldRunUnloadListenerBeforeClosing(
+ 
+ int TabStripModel::ConstrainInsertionIndex(int index, bool pinned_tab) const {
+   return pinned_tab ? std::clamp(index, 0, IndexOfFirstNonPinnedTab())
+-                    : std::clamp(index, IndexOfFirstNonPinnedTab(), count());
++                    : std::clamp(index, IndexOfFirstUnpinnedTab(), count());
+ }
+ 
+ int TabStripModel::ConstrainMoveIndex(int index, bool pinned_tab) const {
+-  return pinned_tab
+-             ? std::clamp(index, 0, IndexOfFirstNonPinnedTab() - 1)
+-             : std::clamp(index, IndexOfFirstNonPinnedTab(), count() - 1);
++  const int last = count() - 1;
++  if (pinned_tab) {
++    return std::clamp(index, 0, std::max(0, IndexOfFirstNonPinnedTab() - 1));
++  }
++  return std::clamp(index, std::min(IndexOfFirstUnpinnedTab(), last), last);
+ }
+ 
+ std::vector<int> TabStripModel::GetIndicesForCommand(int index) const {
+@@ -4318,8 +4570,25 @@ tabs::TabInterface* TabStripModel::GetTabForWebContents(
+ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
+                               uint32_t close_types) {
+   std::vector<content::WebContents*> filtered_items;
++  const bool preserve_anchored_tabs =
++      !closing_all_ && (close_types & TabCloseTypes::CLOSE_USER_GESTURE);
+   for (content::WebContents* contents : items) {
+     tabs::TabInterface* tab = GetTabForWebContents(contents);
++    if (preserve_anchored_tabs && helium::IsAnchoredPinnedTab(tab)) {
++      const helium::PersistentItemCloseAction action =
++          helium::GetPersistentItemCloseAction(
++              helium::IsPersistentItemTab(tab),
++              helium::IsAnchoredPinnedTabAwayFromHome(tab));
++      if (action == helium::PersistentItemCloseAction::kReturnHome) {
++        if (items.size() == 1u) {
++          helium::ReturnAnchoredPinnedTabHome(tab);
++        }
++        continue;
++      }
++      if (action == helium::PersistentItemCloseAction::kKeepOpen) {
++        continue;
++      }
++    }
+     if (IsTabClosable(tab)) {
+       filtered_items.push_back(contents);
+     } else {
+@@ -4932,10 +5201,68 @@ split_tabs::SplitTabId TabStripModel::AddToSplitImpl(
+     tabs.push_back(tab);
+   }
+ 
+-  // Add the tabs to a split with the active index.
+-  MoveTabsAndSetPropertiesImpl(indices, pivot_index,
+-                               GetTabGroupForTab(pivot_index),
+-                               IsTabPinned(pivot_index));
++  if (!CanPreserveSavedSplitParent(tabs)) {
++    return split_id;
++  }
++
++  if (tabs::TabInterface* saved_source = FindSavedSplitSource(tabs)) {
++    // A Pin's parent can be a folder. The generic move path only understands
++    // native pinning, groups and ordinary tabs, so move the companion instead
++    // of moving the saved source out of its collection.
++    tabs::TabCollection* parent =
++        GetSavedSplitParent(saved_source)->GetHandle().Get();
++    for (tabs::TabInterface* tab : tabs) {
++      if (tab == saved_source) {
++        continue;
++      }
++      if (!helium::IsPersistentItemTab(tab) &&
++          !helium::IsAnchoredPinnedTab(tab)) {
++        MarkSavedSplitCompanion(tab);
++      }
++      if (tab->GetParentCollection() == parent) {
++        continue;
++      }
++      if (parent->type() == tabs::TabCollection::Type::PINNED) {
++        const int initial_index = GetIndexOfTab(tab);
++        const int source_index = GetIndexOfTab(saved_source);
++        MoveTabToIndexImpl(initial_index,
++                           source_index + 1 - (initial_index < source_index),
++                           std::nullopt, true, false);
++      } else {
++        // The recursive move removes an emptied group and notifies its model.
++        // A direct Pin-parent move cannot perform that group cleanup.
++        if (tab->GetGroup()) {
++          const int grouped_index = GetIndexOfTab(tab);
++          MoveTabToIndexImpl(grouped_index, grouped_index, std::nullopt, false,
++                             false);
++        }
++        const int initial_index = GetIndexOfTab(tab);
++        const bool was_pinned = tab->IsPinned();
++        FixOpeners(initial_index);
++        TabStripSelectionChange selection(
++            GetActiveTab(), selection_model().GetListSelectionModel());
++        const int final_index = CompletePinCollectionMove(
++            tab, initial_index,
++            contents_data_->MoveTabToCollection(
++                tab, parent, parent->GetIndexOfTab(saved_source).value() + 1),
++            std::move(selection));
++        if (was_pinned != tab->IsPinned()) {
++          for (auto& observer : observers_) {
++            observer.OnTabPinnedStateChanged(tab, final_index);
++          }
++        }
++      }
++    }
++    std::ranges::sort(tabs,
++                      [this](tabs::TabInterface* a, tabs::TabInterface* b) {
++                        return GetIndexOfTab(a) < GetIndexOfTab(b);
++                      });
++  } else {
++    // Add the tabs to a split with the active index.
++    MoveTabsAndSetPropertiesImpl(indices, pivot_index,
++                                 GetTabGroupForTab(pivot_index),
++                                 IsTabPinned(pivot_index));
++  }
+ 
+   contents_data_->CreateSplit(split_id, tabs, visual_data);
+   selection_model_.InvalidateListSelectionModel(base::PassKey<TabStripModel>());
+@@ -5008,6 +5335,40 @@ void TabStripModel::RemoveSplitImpl(
+   }
+ 
+   NotifySplitTabRemoved(split_id, tabs_with_indices, reason);
++
++  for (const auto& [tab, index] : tabs_with_indices) {
++    if (!IsSavedSplitCompanion(tab)) {
++      continue;
++    }
++    // Unsplitting is often an intermediate step in a move, close or replace.
++    // Those operations still borrow indices, so relocate the companion after
++    // the operation has finished and resolve its current identity again.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](base::WeakPtr<TabStripModel> model, tabs::TabHandle handle) {
++              tabs::TabInterface* companion = handle.Get();
++              if (!model || !companion ||
++                  model->GetIndexOfTab(companion) == TabStripModel::kNoTab ||
++                  !IsSavedSplitCompanion(companion) || companion->IsSplit()) {
++                return;
++              }
++              if (helium::IsPersistentItemTab(companion) ||
++                  helium::IsAnchoredPinnedTab(companion)) {
++                ClearSavedSplitCompanion(companion);
++                return;
++              }
++              if (model->contents_data_->IsPinTab(companion)) {
++                model->MoveTabFromPin(companion);
++              } else if (companion->IsPinned()) {
++                model->SetTabPinned(model->GetIndexOfTab(companion), false);
++              }
++              if ((companion = handle.Get())) {
++                ClearSavedSplitCompanion(companion);
++              }
++            },
++            weak_factory_.GetWeakPtr(), tab->GetHandle()));
++  }
+ }
+ 
+ void TabStripModel::UpdateTabInSplitImpl(tabs::TabInterface* split_tab,
+@@ -5026,6 +5387,125 @@ void TabStripModel::UpdateTabInSplitImpl(tabs::TabInterface* split_tab,
+   CHECK(std::any_of(tabs_to_split.begin(), tabs_to_split.end(),
+                     [](tabs::TabInterface* t) { return t->IsActivated(); }));
+ 
++  tabs::TabInterface* update_tab = GetTabAtIndex(update_index);
++  if (FindSavedSplitSource(tabs_to_split) || GetSavedSplitParent(update_tab)) {
++    if (tabs_to_split.size() != 2u || update_tab->IsSplit() ||
++        (helium::IsAnchoredPinnedTab(update_tab) &&
++         !GetSavedSplitParent(update_tab))) {
++      return;
++    }
++    tabs::TabInterface* retained_tab =
++        tabs_to_split[0] == split_tab ? tabs_to_split[1] : tabs_to_split[0];
++    const bool source_on_left = tabs_to_split[0] == retained_tab;
++    const std::vector<tabs::TabInterface*> resulting_tabs = {retained_tab,
++                                                             update_tab};
++    tabs::TabInterface* saved_source = FindSavedSplitSource(resulting_tabs);
++    if (saved_source && helium::IsPersistentItemTab(retained_tab) &&
++        helium::IsPersistentItemTab(update_tab) &&
++        !helium::AreTabsInSamePersistentItem(retained_tab, update_tab)) {
++      // Independent durable records cannot share one native split without
++      // giving its panes conflicting ownership.
++      return;
++    }
++
++    const bool outgoing_saved = helium::IsPersistentItemTab(split_tab);
++    const std::optional<tab_groups::TabGroupId> update_group =
++        update_tab->GetGroup();
++    const bool update_pinned = update_tab->IsPinned();
++    tabs::TabInterface* new_active_tab =
++        initial_split_active ? update_tab : retained_tab;
++
++    NotifyInactiveSplitTabWillBecomeHidden(split_id);
++    RemoveSplitImpl(split_id,
++                    SplitTabChange::SplitTabRemoveReason::kSplitTabUpdated);
++
++    if (!outgoing_saved && update_type == SplitUpdateType::kSwap) {
++      MoveTabToIndexImpl(GetIndexOfTab(split_tab), GetIndexOfTab(update_tab),
++                         update_group, update_pinned, false);
++      ClearSavedSplitCompanion(split_tab);
++    }
++
++    if (!saved_source) {
++      // Replacing the saved pane leaves its original tab at home. The remaining
++      // companion and incoming tab have no saved affinity and split as
++      // ordinary tabs.
++      for (tabs::TabInterface* tab : resulting_tabs) {
++        if (contents_data_->IsPinTab(tab)) {
++          const int initial_index = GetIndexOfTab(tab);
++          FixOpeners(initial_index);
++          TabStripSelectionChange selection(
++              GetActiveTab(), selection_model().GetListSelectionModel());
++          CompletePinCollectionMove(tab, initial_index,
++                                    contents_data_->MoveTabFromPin(tab),
++                                    std::move(selection));
++        } else if (tab->IsPinned()) {
++          SetTabPinnedImpl(GetIndexOfTab(tab), false);
++        }
++        ClearSavedSplitCompanion(tab);
++      }
++    } else if (saved_source == retained_tab) {
++      // Preserve which pane the source occupied when replacing its companion.
++      tabs::TabCollection* parent =
++          GetSavedSplitParent(saved_source)->GetHandle().Get();
++      if (parent->type() == tabs::TabCollection::Type::PINNED) {
++        const int initial_index = GetIndexOfTab(update_tab);
++        const int source_index = GetIndexOfTab(saved_source);
++        MoveTabToIndexImpl(initial_index,
++                           source_index + (source_on_left ? 1 : 0) -
++                               (initial_index < source_index),
++                           std::nullopt, true, false);
++      } else {
++        if (update_tab->GetGroup()) {
++          const int grouped_index = GetIndexOfTab(update_tab);
++          MoveTabToIndexImpl(grouped_index, grouped_index, std::nullopt, false,
++                             false);
++        }
++        const int initial_index = GetIndexOfTab(update_tab);
++        const bool was_pinned = update_tab->IsPinned();
++        FixOpeners(initial_index);
++        TabStripSelectionChange selection(
++            GetActiveTab(), selection_model().GetListSelectionModel());
++        const int final_index = CompletePinCollectionMove(
++            update_tab, initial_index,
++            contents_data_->MoveTabToCollection(
++                update_tab, parent,
++                parent->GetIndexOfTab(saved_source).value() +
++                    (source_on_left ? 1 : 0)),
++            std::move(selection));
++        if (was_pinned != update_tab->IsPinned()) {
++          for (auto& observer : observers_) {
++            observer.OnTabPinnedStateChanged(update_tab, final_index);
++          }
++        }
++      }
++    }
++
++    if (!outgoing_saved && update_type == SplitUpdateType::kReplace) {
++      CloseTabs({split_tab->GetContents()}, TabCloseTypes::CLOSE_USER_GESTURE);
++    }
++
++    tabs::TabStripModelSelectionState new_selection = selection_model_;
++    SetSelectedTab(new_selection, new_active_tab);
++    TabStripSelectionChange selection =
++        SetSelection(new_selection, TabStripModelObserver::CHANGE_REASON_NONE,
++                     /*triggered_by_other_operation=*/true);
++    if (selection.active_tab_changed() || selection.selection_changed()) {
++      TabStripModelChange change;
++      OnChange(change, selection);
++    }
++
++    std::vector<int> resulting_indices = {GetIndexOfTab(retained_tab),
++                                          GetIndexOfTab(update_tab)};
++    std::ranges::sort(resulting_indices);
++    AddToSplitImpl(split_id, resulting_indices, GetIndexOfTab(new_active_tab),
++                   split_visual_data,
++                   SplitTabChange::SplitTabAddReason::kSplitTabUpdated);
++    if (ContainsSplit(split_id)) {
++      split_tabs::LogSplitViewUpdatedUKM(this, split_id);
++    }
++    return;
++  }
++
+   // Remove `split_tab` from `tabs_to_split` as it will be replaced or swapped
+   // out of the split and remove the active tab.
+   std::erase_if(tabs_to_split, [split_tab](tabs::TabInterface* tab) {
+diff --git a/chrome/browser/ui/tabs/tab_strip_model.h b/chrome/browser/ui/tabs/tab_strip_model.h
+index 4e628bb..535a4db 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model.h
++++ b/chrome/browser/ui/tabs/tab_strip_model.h
+@@ -73,6 +73,7 @@ enum class SplitTabOrientationChangeSource;
+ }  // namespace split_tabs
+ 
+ namespace tabs {
++class TabCollection;
+ class SplitTabCollection;
+ class TabStripCollection;
+ class TabGroupTabCollection;
+@@ -406,6 +407,12 @@ class TabStripModel {
+                         bool select_after_move,
+                         std::optional<tab_groups::TabGroupId> group);
+ 
++  int MoveTabToPin(tabs::TabInterface* tab, size_t direct_index = SIZE_MAX);
++  int MoveTabToPinCollection(tabs::TabInterface* tab,
++                            tabs::TabCollection* parent,
++                            size_t direct_index = SIZE_MAX);
++  int MoveTabFromPin(tabs::TabInterface* tab);
++
+   // Moves the selected tabs to `index`. `index` is treated as if the tab strip
+   // did not contain any of the selected tabs. For example, if the tabstrip
+   // contains [A b c D E f] (upper case selected) and this is invoked with 1 the
+@@ -565,6 +572,9 @@ class TabStripModel {
+   // pinned tabs.
+   int IndexOfFirstNonPinnedTab() const;
+ 
++  // Ordinary unpinned tabs follow Favorites and Pins.
++  int IndexOfFirstUnpinnedTab() const;
++
+   // Extends the selection from the anchor to `index`.
+   void ExtendSelectionTo(int index);
+ 
+@@ -862,6 +872,9 @@ class TabStripModel {
+   // Sets the sound content setting for each site at the `indices`.
+   void SetSitesMuted(const std::vector<int>& indices, bool mute) const;
+ 
++  // Whether the pin menu action manages a saved Space Favorite for this tab.
++  bool UsesFavoriteCommand(int index) const;
++
+   // Returns true if 'CommandTogglePinned' will pin. `index` is the index
+   // supplied to `ExecuteContextMenuCommand`.
+   bool WillContextMenuPin(int index);
+@@ -1350,6 +1363,11 @@ class TabStripModel {
+   // pinned tabs placement, group contiguity and selected tabs validity.
+   void CompleteModelUpdateTransaction();
+ 
++  int CompletePinCollectionMove(tabs::TabInterface* tab,
++                                int initial_index,
++                                size_t final_index,
++                                TabStripSelectionChange& selection);
++
+   void SendMoveNotificationForTab(
+       int index,
+       int to_position,
+diff --git a/chrome/browser/ui/tabs/tab_strip_model_unittest.cc b/chrome/browser/ui/tabs/tab_strip_model_unittest.cc
+index d3e6c5f..2042593 100644
+--- a/chrome/browser/ui/tabs/tab_strip_model_unittest.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model_unittest.cc
+@@ -59,6 +59,9 @@
+ #include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_group_tab_collection.h"
++#include "components/tabs/public/folder_tab_collection.h"
++#include "components/tabs/public/pin_tab_collection.h"
++#include "components/tabs/public/tab_strip_collection.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/web_modal/web_contents_modal_dialog_manager.h"
+ #include "components/web_modal/web_contents_modal_dialog_manager_delegate.h"
+@@ -5639,6 +5642,84 @@ TEST_F(TabStripModelTest, MoveTabPrevious_SplitPinned) {
+   tabstrip()->CloseAllTabs();
+ }
+ 
++TEST_F(TabStripModelTest, MoveTabsAcrossArciumPinCollection) {
++  PrepareTabs(tabstrip(), 3);
++  tabs::TabInterface* tab0 = tabstrip()->GetTabAtIndex(0);
++  tabs::TabInterface* tab1 = tabstrip()->GetTabAtIndex(1);
++  tabs::TabInterface* tab2 = tabstrip()->GetTabAtIndex(2);
++  auto* strip = static_cast<tabs::TabStripCollection*>(
++      const_cast<tabs::TabCollection*>(tabstrip()->Root()));
++
++  tabstrip()->MoveTabToPin(tab1);
++  EXPECT_TRUE(strip->IsPinTab(tab1));
++  EXPECT_EQ(0, tabstrip()->GetIndexOfTab(tab1));
++  EXPECT_EQ(1, tabstrip()->GetIndexOfTab(tab0));
++
++  tabstrip()->MoveTabToPin(tab2, 0);
++  EXPECT_EQ(0, tabstrip()->GetIndexOfTab(tab2));
++  EXPECT_EQ(1, tabstrip()->GetIndexOfTab(tab1));
++
++  tabstrip()->MoveTabToPinCollection(tab1, strip->pin_collection(), 0);
++  EXPECT_EQ(0, tabstrip()->GetIndexOfTab(tab1));
++  EXPECT_EQ(1, tabstrip()->GetIndexOfTab(tab2));
++
++  tabstrip()->MoveTabFromPin(tab1);
++  EXPECT_FALSE(strip->IsPinTab(tab1));
++  EXPECT_EQ(0, tabstrip()->GetIndexOfTab(tab2));
++  EXPECT_EQ(1, tabstrip()->GetIndexOfTab(tab1));
++  EXPECT_EQ(2, tabstrip()->GetIndexOfTab(tab0));
++}
++
++TEST_F(TabStripModelTest, KeepEmptySpaceFolderAfterClosingLastTab) {
++  PrepareTabs(tabstrip(), 2);
++  auto* strip = static_cast<tabs::TabStripCollection*>(
++      const_cast<tabs::TabCollection*>(tabstrip()->Root()));
++  auto* folder = strip->CreatePinFolder(u"Reading");
++  auto folder_handle = folder->GetHandle();
++  auto* tab = tabstrip()->GetTabAtIndex(1);
++  tabstrip()->MoveTabToPinCollection(tab, folder);
++  const int index = tabstrip()->GetIndexOfTab(tab);
++  tabstrip()->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);
++  ASSERT_EQ(folder, folder_handle.Get());
++  EXPECT_EQ(0u, folder->ChildCount());
++  EXPECT_EQ(folder, strip->FindOrCreateFolder(strip->pin_collection(),
++                                              u"Reading", false));
++  tabstrip()->CloseAllTabs();
++}
++
++TEST_F(TabStripModelTest, MovingLastTabOutKeepsNestedSpaceFolder) {
++  PrepareTabs(tabstrip(), 3);
++  auto* strip = static_cast<tabs::TabStripCollection*>(
++      const_cast<tabs::TabCollection*>(tabstrip()->Root()));
++  auto* outer = strip->CreatePinFolder(u"Reading");
++  auto* inner = strip->CreatePinFolder(outer, u"Later", true);
++  auto handle = inner->GetHandle();
++  auto* tab = tabstrip()->GetTabAtIndex(2);
++  tabstrip()->MoveTabToPinCollection(tab, inner);
++  tabstrip()->MoveWebContentsAt(tabstrip()->GetIndexOfTab(tab), 2, false);
++  ASSERT_EQ(inner, handle.Get());
++  EXPECT_EQ(outer, inner->GetParentCollection());
++  EXPECT_TRUE(inner->collapsed());
++  EXPECT_EQ(0u, inner->ChildCount());
++  EXPECT_FALSE(strip->IsPinTab(tab));
++  tabstrip()->CloseAllTabs();
++}
++
++TEST_F(TabStripModelTest, NativePinCanCoexistWithSpacePin) {
++  PrepareTabs(tabstrip(), 2);
++  auto* native = tabstrip()->GetTabAtIndex(0);
++  auto* space_pin = tabstrip()->GetTabAtIndex(1);
++  tabstrip()->MoveTabToPin(space_pin);
++  const int index = tabstrip()->SetTabPinned(tabstrip()->GetIndexOfTab(native),
++                                             true);
++  EXPECT_TRUE(tabstrip()->IsTabPinned(index));
++  EXPECT_FALSE(tabstrip()->UsesFavoriteCommand(index));
++  EXPECT_EQ(native, tabstrip()->GetTabAtIndex(index));
++  EXPECT_EQ(1, tabstrip()->IndexOfFirstNonPinnedTab());
++  EXPECT_EQ(2, tabstrip()->IndexOfFirstUnpinnedTab());
++  tabstrip()->CloseAllTabs();
++}
++
+ TEST_F(TabStripModelTest, MoveSelectedTabsTo) {
+   struct TestData {
+     // Number of tabs the tab strip should have.
+diff --git a/components/tabs/BUILD.gn b/components/tabs/BUILD.gn
+index 1b8f484..3d5d8ff 100644
+--- a/components/tabs/BUILD.gn
++++ b/components/tabs/BUILD.gn
+@@ -20,6 +20,8 @@ source_set("enum") {
+ source_set("public") {
+   sources = [
+     "public/direct_child_walker.h",
++    "public/folder_tab_collection.h",
++    "public/pin_tab_collection.h",
+     "public/pinned_tab_collection.h",
+     "public/split_tab_collection.h",
+     "public/split_tab_data.h",
+@@ -53,6 +55,8 @@ source_set("public") {
+ 
+ source_set("impl") {
+   sources = [
++    "impl/folder_tab_collection.cc",
++    "impl/pin_tab_collection.cc",
+     "impl/pinned_tab_collection.cc",
+     "impl/split_tab_collection.cc",
+     "impl/split_tab_data.cc",
+diff --git a/components/tabs/impl/folder_tab_collection.cc b/components/tabs/impl/folder_tab_collection.cc
+new file mode 100644
+index 0000000..3f4d5cb
+--- /dev/null
++++ b/components/tabs/impl/folder_tab_collection.cc
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "components/tabs/public/folder_tab_collection.h"
++
++#include <utility>
++
++namespace tabs {
++
++FolderTabCollection::FolderTabCollection(std::u16string title)
++    : TabCollection(TabCollection::Type::FOLDER,
++                    {TabCollection::Type::FOLDER, TabCollection::Type::SPLIT},
++                    /*supports_tabs=*/true),
++      title_(std::move(title)) {}
++
++FolderTabCollection::~FolderTabCollection() = default;
++
++}  // namespace tabs
+diff --git a/components/tabs/impl/pin_tab_collection.cc b/components/tabs/impl/pin_tab_collection.cc
+new file mode 100644
+index 0000000..2dbc7b1
+--- /dev/null
++++ b/components/tabs/impl/pin_tab_collection.cc
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "components/tabs/public/pin_tab_collection.h"
++
++namespace tabs {
++
++PinTabCollection::PinTabCollection()
++    : TabCollection(TabCollection::Type::PIN,
++                    {TabCollection::Type::FOLDER, TabCollection::Type::SPLIT},
++                    /*supports_tabs=*/true) {}
++
++PinTabCollection::~PinTabCollection() = default;
++
++}  // namespace tabs
+diff --git a/components/tabs/impl/tab_strip_collection.cc b/components/tabs/impl/tab_strip_collection.cc
+index bfb0b51..6b00573 100644
+--- a/components/tabs/impl/tab_strip_collection.cc
++++ b/components/tabs/impl/tab_strip_collection.cc
+@@ -4,14 +4,19 @@
+ 
+ #include "components/tabs/public/tab_strip_collection.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <set>
++#include <string>
++#include <utility>
+ 
+ #include "base/containers/adapters.h"
+ #include "base/memory/ptr_util.h"
+ #include "components/split_tabs/split_tab_id.h"
+ #include "components/split_tabs/split_tab_visual_data.h"
++#include "components/tabs/public/folder_tab_collection.h"
++#include "components/tabs/public/pin_tab_collection.h"
+ #include "components/tabs/public/pinned_tab_collection.h"
+ #include "components/tabs/public/split_tab_collection.h"
+ #include "components/tabs/public/tab_collection.h"
+@@ -59,13 +64,16 @@ namespace tabs {
+ TabStripCollection::TabStripCollection(bool send_notifications_immediately)
+     : TabCollection(
+           TabCollection::Type::TABSTRIP,
+-          {TabCollection::Type::PINNED, TabCollection::Type::UNPINNED},
++          {TabCollection::Type::PINNED, TabCollection::Type::PIN,
++           TabCollection::Type::UNPINNED},
+           /*supports_tabs=*/false,
+           send_notifications_immediately) {
+   pinned_collection_ =
+       AddCollection(std::make_unique<PinnedTabCollection>(), 0);
++  pin_collection_ =
++      AddCollection(std::make_unique<PinTabCollection>(), 1);
+   unpinned_collection_ =
+-      AddCollection(std::make_unique<UnpinnedTabCollection>(), 1);
++      AddCollection(std::make_unique<UnpinnedTabCollection>(), 2);
+ }
+ 
+ TabStripCollection::~TabStripCollection() = default;
+@@ -74,6 +82,117 @@ size_t TabStripCollection::IndexOfFirstNonPinnedTab() const {
+   return pinned_collection_->TabCountRecursive();
+ }
+ 
++size_t TabStripCollection::IndexOfFirstUnpinnedTab() const {
++  return pinned_collection_->TabCountRecursive() +
++         pin_collection_->TabCountRecursive();
++}
++
++bool TabStripCollection::IsPinTab(const TabInterface* tab) const {
++  if (!tab) {
++    return false;
++  }
++  const TabCollection* ancestor = tab->GetParentCollection();
++  while (ancestor) {
++    if (ancestor == pin_collection_) {
++      return true;
++    }
++    if (ancestor == pinned_collection_ || ancestor == unpinned_collection_ ||
++        ancestor == this) {
++      return false;
++    }
++    ancestor = ancestor->GetParentCollection();
++  }
++  return false;
++}
++
++size_t TabStripCollection::MoveTabToPin(TabInterface* tab,
++                                        size_t direct_index) {
++  CHECK(tab);
++  const size_t dst_direct =
++      std::min(direct_index, pin_collection_->ChildCount());
++  TabCollection::Position position{pin_collection_->GetHandle(),
++                                   dst_direct};
++  MoveTabImpl(tab, position);
++  return GetIndexOfTabRecursive(tab).value();
++}
++
++size_t TabStripCollection::MoveTabFromPin(TabInterface* tab) {
++  CHECK(tab);
++  CHECK(IsPinTab(tab));
++  TabCollection::Position position{unpinned_collection_->GetHandle(), 0};
++  MoveTabImpl(tab, position);
++  return GetIndexOfTabRecursive(tab).value();
++}
++
++FolderTabCollection* TabStripCollection::CreatePinFolder(
++    std::u16string title,
++    size_t direct_index) {
++  return CreatePinFolder(pin_collection_, std::move(title), false,
++                         direct_index);
++}
++
++FolderTabCollection* TabStripCollection::CreatePinFolder(
++    TabCollection* parent,
++    std::u16string title,
++    bool collapsed,
++    size_t direct_index) {
++  CHECK(parent);
++  CHECK(parent == pin_collection_ ||
++        parent->type() == TabCollection::Type::FOLDER);
++  const size_t dst_direct = direct_index == SIZE_MAX
++                                ? parent->ChildCount()
++                                : std::min(direct_index, parent->ChildCount());
++  auto folder = std::make_unique<FolderTabCollection>(std::move(title));
++  folder->SetCollapsed(collapsed);
++  FolderTabCollection* folder_ptr = folder.get();
++  AddTabCollectionImpl(
++      std::move(folder),
++      TabCollection::Position{parent->GetHandle(), dst_direct});
++  return folder_ptr;
++}
++
++FolderTabCollection* TabStripCollection::FindOrCreateFolder(
++    TabCollection* parent,
++    const std::u16string& title,
++    bool collapsed) {
++  CHECK(parent);
++  CHECK(parent == pin_collection_ ||
++        parent->type() == TabCollection::Type::FOLDER);
++
++  for (const auto& child : parent->GetChildren()) {
++    if (!std::holds_alternative<std::unique_ptr<TabCollection>>(child)) {
++      continue;
++    }
++    TabCollection* child_collection =
++        std::get<std::unique_ptr<TabCollection>>(child).get();
++    if (child_collection->type() != TabCollection::Type::FOLDER) {
++      continue;
++    }
++    auto* folder = static_cast<FolderTabCollection*>(child_collection);
++    if (folder->title() == title) {
++      folder->SetCollapsed(collapsed);
++      return folder;
++    }
++  }
++
++  return CreatePinFolder(parent, title, collapsed);
++}
++
++size_t TabStripCollection::MoveTabToCollection(TabInterface* tab,
++                                               TabCollection* parent,
++                                               size_t direct_index) {
++  CHECK(tab);
++  CHECK(parent);
++  CHECK(parent == pin_collection_ ||
++        parent->type() == TabCollection::Type::FOLDER);
++  const size_t dst_direct = direct_index == SIZE_MAX
++                                ? parent->ChildCount()
++                                : std::min(direct_index, parent->ChildCount());
++  TabCollection::Position position{parent->GetHandle(), dst_direct};
++  MoveTabImpl(tab, position);
++  return GetIndexOfTabRecursive(tab).value();
++}
++
+ void TabStripCollection::AddTabRecursive(
+     ScopedTab tab,
+     size_t index,
+@@ -166,8 +285,8 @@ void TabStripCollection::MoveTabsRecursive(
+ 
+     // Remove previous collection if needed. This also notifies the
+     // collection is removed.
+-    if (src_parent_collection != unpinned_collection_ &&
+-        src_parent_collection != pinned_collection_ &&
++    if ((src_parent_collection->type() == TabCollection::Type::GROUP ||
++         src_parent_collection->type() == TabCollection::Type::SPLIT) &&
+         src_parent_collection->TabCountRecursive() == 0) {
+       RemoveTabCollectionImpl(src_parent_collection);
+     }
+@@ -268,14 +387,16 @@ ChildrenPtrs TabStripCollection::GetTabsAndCollectionsForMove(
+   ChildrenPtrs move_datas;
+ 
+   // Iterates through `tab_indices`. If the tab is a direct child of
+-  // `pinned_collection_` or `unpinned_collection_` return it directly as it
+-  // needs to be removed directly. Otherwise potentially return the biggest
+-  // subcollection that contains the tab to be removed.
++  // `pinned_collection_`, `pin_collection_`, or `unpinned_collection_`
++  // return it directly as it needs to be removed directly. Otherwise
++  // potentially return the biggest subcollection that contains the tab to be
++  // removed.
+   int array_index = 0;
+   while (array_index < static_cast<int>(tab_indices.size())) {
+     TabInterface* tab = GetTabAtIndexRecursive(tab_indices[array_index]);
+     TabCollection* collection = tab->GetParentCollection(GetPassKey());
+     if (collection == pinned_collection_ ||
++        collection == pin_collection_ ||
+         collection == unpinned_collection_) {
+       TabInterface* move_data =
+           GetTabAtIndexRecursive(tab_indices[array_index]);
+@@ -291,6 +412,7 @@ ChildrenPtrs TabStripCollection::GetTabsAndCollectionsForMove(
+       // `candidate_subtree_collection` is the next potential subcollection to
+       // remove.
+       while ((candidate_subtree_collection != pinned_collection_ &&
++              candidate_subtree_collection != pin_collection_ &&
+               candidate_subtree_collection != unpinned_collection_) &&
+              selected_collections.contains(candidate_subtree_collection)) {
+         subtree_to_remove = candidate_subtree_collection;
+@@ -319,12 +441,17 @@ ScopedTab TabStripCollection::RemoveTabAtIndexRecursive(size_t index) {
+       tab_to_be_removed->GetParentCollection(GetPassKey());
+   CHECK(parent_collection);
+ 
+-  // If it is the only tab in the group remove the collection.
+-  if (parent_collection != unpinned_collection_ &&
+-      parent_collection != pinned_collection_ &&
++  // Groups and splits retire when emptied. Space folders can stay empty.
++  if ((parent_collection->type() == TabCollection::Type::GROUP ||
++       parent_collection->type() == TabCollection::Type::SPLIT) &&
+       parent_collection->TabCountRecursive() == 1) {
+-    RemoveTabCollectionImpl(parent_collection);
+-    return parent_collection->MaybeRemoveTab(tab_to_be_removed);
++    std::unique_ptr<TabCollection> detached_parent =
++        RemoveTabCollectionImpl(parent_collection);
++    // Group removal deliberately parks saved groups and returns nullptr. In
++    // that case the original collection still owns the tab and must perform
++    // the removal itself.
++    return detached_parent ? detached_parent->MaybeRemoveTab(tab_to_be_removed)
++                           : parent_collection->MaybeRemoveTab(tab_to_be_removed);
+   } else {
+     return RemoveTabImpl(tab_to_be_removed);
+   }
+@@ -764,7 +891,13 @@ TabCollection::Position TabStripCollection::GetInsertionDetails(
+     }
+     insert_collection = group_collection;
+   } else {
+-    size_t offset = pinned_collection_->TabCountRecursive();
++    // Ordinary unpinned tabs live after favorites + pins. Chromium call
++    // sites still pass IndexOfFirstNonPinnedTab() as the unpinned start;
++    // clamp so inserts never land inside the persistent section.
++    size_t offset = IndexOfFirstUnpinnedTab();
++    if (static_cast<size_t>(index) < offset) {
++      index = static_cast<int>(offset);
++    }
+     direct_dst_index = unpinned_collection_->ToDirectIndex(index - offset);
+     insert_collection = unpinned_collection_;
+   }
+diff --git a/components/tabs/public/folder_tab_collection.h b/components/tabs/public/folder_tab_collection.h
+new file mode 100644
+index 0000000..84a4bb0
+--- /dev/null
++++ b/components/tabs/public/folder_tab_collection.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef COMPONENTS_TABS_PUBLIC_FOLDER_TAB_COLLECTION_H_
++#define COMPONENTS_TABS_PUBLIC_FOLDER_TAB_COLLECTION_H_
++
++#include <string>
++#include <utility>
++
++#include "components/tabs/public/tab_collection.h"
++
++namespace tabs {
++
++// Nested folder under a PinTabCollection (or another folder). Not a
++// Chromium tab group — folders exist only in the persistent section.
++class FolderTabCollection : public TabCollection {
++ public:
++  explicit FolderTabCollection(std::u16string title);
++  ~FolderTabCollection() override;
++  FolderTabCollection(const FolderTabCollection&) = delete;
++  FolderTabCollection& operator=(const FolderTabCollection&) = delete;
++
++  const std::u16string& title() const { return title_; }
++  void SetTitle(std::u16string title) { title_ = std::move(title); }
++
++  bool collapsed() const { return collapsed_; }
++  void SetCollapsed(bool collapsed) { collapsed_ = collapsed; }
++
++  void SetProvenance(std::string source,
++                     std::string collection_id,
++                     std::string item_id) {
++    provenance_source_ = std::move(source);
++    provenance_collection_id_ = std::move(collection_id);
++    provenance_item_id_ = std::move(item_id);
++  }
++  const std::string& provenance_source() const { return provenance_source_; }
++  const std::string& provenance_collection_id() const {
++    return provenance_collection_id_;
++  }
++  const std::string& provenance_item_id() const {
++    return provenance_item_id_;
++  }
++
++ private:
++  std::u16string title_;
++  bool collapsed_ = false;
++  std::string provenance_source_;
++  std::string provenance_collection_id_;
++  std::string provenance_item_id_;
++};
++
++}  // namespace tabs
++
++#endif  // COMPONENTS_TABS_PUBLIC_FOLDER_TAB_COLLECTION_H_
+diff --git a/components/tabs/public/pin_tab_collection.h b/components/tabs/public/pin_tab_collection.h
+new file mode 100644
+index 0000000..b8740f2
+--- /dev/null
++++ b/components/tabs/public/pin_tab_collection.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef COMPONENTS_TABS_PUBLIC_PIN_TAB_COLLECTION_H_
++#define COMPONENTS_TABS_PUBLIC_PIN_TAB_COLLECTION_H_
++
++#include "components/tabs/public/tab_collection.h"
++
++namespace tabs {
++
++// Container for Helium pins. Lives between PINNED (favorites) and UNPINNED
++// in TabStripCollection. May contain tabs, nested FOLDER collections, and
++// splits — but not Chromium tab groups.
++class PinTabCollection : public TabCollection {
++ public:
++  PinTabCollection();
++  ~PinTabCollection() override;
++  PinTabCollection(const PinTabCollection&) = delete;
++  PinTabCollection& operator=(const PinTabCollection&) = delete;
++};
++
++}  // namespace tabs
++
++#endif  // COMPONENTS_TABS_PUBLIC_PIN_TAB_COLLECTION_H_
+diff --git a/components/tabs/public/tab_collection.h b/components/tabs/public/tab_collection.h
+index ea97e90..6ae6be5 100644
+--- a/components/tabs/public/tab_collection.h
++++ b/components/tabs/public/tab_collection.h
+@@ -144,24 +144,28 @@ class TabCollection : public SupportsHandles<TabCollectionHandleFactory> {
+   }
+ 
+   // Type describes the various kinds of tab collections:
+-  // - TABSTRIP:  The main container for tabs in a browser window.
+-  // - PINNED:    A container for pinned tabs.
+-  // - UNPINNED:  A container for unpinned tabs.
+-  // - GROUP:     A container to grouped tabs.
+-  // - SPLIT:     A container for split tabs.
++  // - TABSTRIP:    The main container for tabs in a browser window.
++  // - PINNED:      A container for pinned tabs.
++  // - PIN:  Helium pins (between pinned/unpinned).
++  // - UNPINNED:    A container for unpinned tabs.
++  // - GROUP:       A container to grouped tabs.
++  // - SPLIT:       A container for split tabs.
++  // - FOLDER:      Helium nested folder under PIN (not a tab group).
+   // LINT.IfChange(TYPE)
+   enum class Type : uint8_t {
+     MIN,
+     TABSTRIP = MIN,
+     PINNED,
++    PIN,
+     UNPINNED,
+     GROUP,
+     SPLIT,
+-    MAX = SPLIT  // Update value of MAX if adding a new type.
++    FOLDER,
++    MAX = FOLDER  // Update value of MAX if adding a new type.
+   };
+ 
+   using TypeEnumSet = base::EnumSet<Type, Type::MIN, Type::MAX>;
+-  // LINT.ThenChange(chrome/browser/ui/views/tabs/vertical/tab_collection_node.h:TYPE)
++  // LINT.ThenChange(chrome/browser/ui/views/tabs/common/tab_collection_node.h:TYPE)
+ 
+   ~TabCollection() override;
+   TabCollection(const TabCollection&) = delete;
+diff --git a/components/tabs/public/tab_context_menu_command.h b/components/tabs/public/tab_context_menu_command.h
+index b4b5579..964542f 100644
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -18,6 +18,11 @@ enum TabContextMenuCommand {
+   CommandCloseTabsToRight,
+   CommandCloseTabsToLeft,
+   CommandTogglePinned,
++  CommandMakePin,
++  CommandResetPinHome,
++  CommandReplacePinHome,
++  CommandRemovePin,
++  CommandNewPinFolder,
+   CommandToggleGrouped,
+   CommandToggleSiteMuted,
+   CommandSendTabToSelf,
+diff --git a/components/tabs/public/tab_strip_collection.h b/components/tabs/public/tab_strip_collection.h
+index 8e97179..0ee6aa3 100644
+--- a/components/tabs/public/tab_strip_collection.h
++++ b/components/tabs/public/tab_strip_collection.h
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <optional>
+ #include <set>
++#include <string>
+ #include <unordered_map>
+ 
+ #include "base/types/pass_key.h"
+@@ -22,13 +23,14 @@ namespace tabs {
+ 
+ class TabInterface;
+ class UnpinnedTabCollection;
++class PinTabCollection;
+ class PinnedTabCollection;
+ class TabGroupTabCollection;
++class FolderTabCollection;
+ class SplitTabCollection;
+ 
+ // TabStripCollection is the storage representation of a tabstrip
+-// in a browser. This contains a pinned collection and an unpinned
+-// collection which then contain different tabs and group.
++// in a browser. Children are PINNED → PIN → UNPINNED.
+ class TabStripCollection : public TabCollection {
+  public:
+   explicit TabStripCollection(bool send_notifications_immediately = true);
+@@ -37,9 +39,47 @@ class TabStripCollection : public TabCollection {
+   TabStripCollection& operator=(const TabStripCollection&) = delete;
+ 
+   PinnedTabCollection* pinned_collection() { return pinned_collection_; }
++  PinTabCollection* pin_collection() {
++    return pin_collection_;
++  }
++  const PinTabCollection* pin_collection() const {
++    return pin_collection_;
++  }
+   UnpinnedTabCollection* unpinned_collection() { return unpinned_collection_; }
+ 
++  // First recursive index after the pinned section (may be pins).
+   size_t IndexOfFirstNonPinnedTab() const;
++  // First recursive index of the ordinary unpinned section.
++  size_t IndexOfFirstUnpinnedTab() const;
++
++  bool IsPinTab(const TabInterface* tab) const;
++
++  // Moves `tab` into the persistent section at `direct_index` within that
++  // section (or its folder). Returns the new recursive index.
++  size_t MoveTabToPin(TabInterface* tab, size_t direct_index = 0);
++  // Moves `tab` out of pins into unpinned at the front of that section.
++  size_t MoveTabFromPin(TabInterface* tab);
++
++  FolderTabCollection* CreatePinFolder(std::u16string title,
++                                       size_t direct_index = 0);
++
++  // Creates a distinct folder under the Pin root or another folder. Unlike
++  // FindOrCreateFolder(), this never adopts a same-named existing folder.
++  FolderTabCollection* CreatePinFolder(TabCollection* parent,
++                                       std::u16string title,
++                                       bool collapsed = false,
++                                       size_t direct_index = SIZE_MAX);
++
++  // Finds a direct child folder titled `title` under `parent`, or creates one.
++  // `parent` must be the persistent collection or a folder under it.
++  FolderTabCollection* FindOrCreateFolder(TabCollection* parent,
++                                          const std::u16string& title,
++                                          bool collapsed = false);
++
++  // Moves `tab` under `parent` (pins root or folder). Appends by default.
++  size_t MoveTabToCollection(TabInterface* tab,
++                             TabCollection* parent,
++                             size_t direct_index = SIZE_MAX);
+ 
+   void AddTabRecursive(ScopedTab tab,
+                        size_t index,
+@@ -208,6 +248,9 @@ class TabStripCollection : public TabCollection {
+   // destruction.
+   raw_ptr<PinnedTabCollection> pinned_collection_ = nullptr;
+ 
++  // Helium pins between favorites and normal tabs.
++  raw_ptr<PinTabCollection> pin_collection_ = nullptr;
++
+   // All of the unpined tabs and groups for this tabstrip is present in this
+   // collection. This should be below `impl_` to avoid being a dangling pointer
+   // during destruction.
+diff --git a/tools/metrics/histograms/metadata/tab/histograms.xml b/tools/metrics/histograms/metadata/tab/histograms.xml
+index 16589eb..66c699a 100644
+--- a/tools/metrics/histograms/metadata/tab/histograms.xml
++++ b/tools/metrics/histograms/metadata/tab/histograms.xml
+@@ -99,6 +99,11 @@ chromium-metrics-reviews@google.com.
+       summary="the Move to existing window command"/>
+   <variant name="MoveToNewWindow" summary="the Move to new window command"/>
+   <variant name="NewTabToRight" summary="the New Tab To Right command"/>
++  <variant name="MakePin" summary="the Pin command"/>
++  <variant name="NewPersistentFolder" summary="the New Persistent Folder command"/>
++  <variant name="RemovePersistentShortcut" summary="the Unpin command"/>
++  <variant name="ReplacePersistentShortcut" summary="the Replace Persistent Shortcut command"/>
++  <variant name="ResetPersistentShortcut" summary="the Reset Persistent Shortcut command"/>
+   <variant name="Reload" summary="the Reload command"/>
+   <variant name="RemoveFromGroup" summary="the Remove from Group command"/>
+   <variant name="SendTabToSelf" summary="the Send to your device command"/>
