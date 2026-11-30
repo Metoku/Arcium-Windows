@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/gpui-resource-comparison.yml
       - scripts/compare_windows_browsers.py
+      - scripts/summarize_shell_stacks.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -39,10 +40,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not install process counters' }
           $browser = @(Get-ChildItem work/portable -Recurse -Filter chrome.exe)
           if ($browser.Count -ne 1) { throw 'Expected one portable browser executable' }
-          python scripts/compare_windows_browsers.py --arcium $browser[0].FullName --shell work/shell/arcium-shell.exe --out work/comparison.json
+          python scripts/compare_windows_browsers.py --arcium $browser[0].FullName --shell work/shell/arcium-shell.exe --out work/comparison.json --trace-dir work/traces
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         with:
           name: arcium-windows-resource-comparison
           path: work/comparison.json
+          if-no-files-found: error
+      - name: Resolve and summarize idle shell CPU stacks
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/microsoft/perfview/releases/download/v4.0.2/PerfView.exe'
+          curl.exe -fLsS --retry 3 $url -o work/PerfView.exe
+          if ($LASTEXITCODE -ne 0) { throw 'PerfView download failed' }
+          if ((Get-FileHash work/PerfView.exe).Hash -ne 'b89cdc4e2f23db0d893824b4a75e095e5fa623b9a8bdd56d15380fdfa0d7709c') { throw 'PerfView checksum mismatch' }
+          $env:_NT_SYMBOL_PATH = "srv*$env:RUNNER_TEMP\symbols*https://msdl.microsoft.com/download/symbols"
+          foreach ($etl in Get-ChildItem work/traces/*.etl) {
+            $log = "$($etl.FullName).log"
+            $p = Start-Process work/PerfView.exe -ArgumentList "/AcceptEula /NoGui /LogFile:$log userCommand SaveCPUStacks $($etl.FullName) arcium-shell" -Wait -PassThru
+            if ($p.ExitCode -ne 0) {
+              Get-Content $log -Tail 40
+              throw "PerfView returned $($p.ExitCode)"
+            }
+          }
+          python scripts/summarize_shell_stacks.py work/traces
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arcium-shell-idle-cpu-stacks
+          path: |
+            work/traces/*.perfView.xml.zip
+            work/traces/summary.json
           if-no-files-found: error

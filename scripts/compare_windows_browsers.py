@@ -174,7 +174,19 @@ def snapshot(root, profile, shell):
     return time.perf_counter(), memory / 2**20, cpu, roles, threads
 
 
-def trial(which, exe, profile, server, base):
+def trace_idle_shell(target):
+    # Run a separate capture after the baseline samples so tracing overhead
+    # cannot affect the CPU or memory comparison.
+    subprocess.run(["wpr", "-start", "CPU", "-filemode"], check=True)
+    try:
+        time.sleep(30)
+        subprocess.run(["wpr", "-stop", str(target)], check=True)
+    except BaseException:
+        subprocess.run(["wpr", "-cancel"], check=False)
+        raise
+
+
+def trial(which, exe, profile, server, base, trace=None):
     is_shell = which == "shell"
     env = os.environ.copy()
     options = ["--user-data-dir=" + str(profile), "--no-first-run", "--no-default-browser-check"]
@@ -235,6 +247,8 @@ def trial(which, exe, profile, server, base):
         by_role = {k: v * pct for k, v in process_seconds.most_common()}
         hot_threads = [{"tid": tid, "name": thread_names[tid], "cpu_one_core_pct": sec * pct}
                        for tid, sec in thread_seconds.most_common(5) if sec > 0]
+        if trace is not None:
+            trace_idle_shell(trace)
         return {"browser": which, "private_mib": statistics.median(memory),
                 "cpu_one_core_pct": sum(by_role.values()), "cpu_pct_by_role": by_role,
                 "shell_threads": hot_threads, "samples": samples}
@@ -254,7 +268,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("shell", "arcium", "out"):
         parser.add_argument("--" + arg, required=True, type=Path)
+    parser.add_argument("--trace-dir", type=Path, help="Capture separate Windows CPU traces for shell trials")
     args = parser.parse_args()
+    if args.trace_dir:
+        args.trace_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     # Two trials per browser, with each browser running first in one pair.
     order = ["arcium", "shell", "shell", "arcium"]
@@ -266,8 +283,9 @@ def main():
             for i, which in enumerate(order):
                 profile = Path(tmp, str(i))
                 profile.mkdir()
+                trace = args.trace_dir / f"shell-{i}.etl" if which == "shell" and args.trace_dir else None
                 row = trial(which, getattr(args, which).resolve(), profile, server,
-                            f"http://127.0.0.1:{server.server_port}")
+                            f"http://127.0.0.1:{server.server_port}", trace)
                 rows.append(row)
                 print(which, "private MiB", round(row["private_mib"], 1),
                       "CPU % of one core", round(row["cpu_one_core_pct"], 2), flush=True)
