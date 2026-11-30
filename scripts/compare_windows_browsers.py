@@ -1,5 +1,6 @@
 """Compare the released Windows browser and the GPUI shell using fresh profiles."""
 import argparse
+from collections import Counter
 import ctypes
 from ctypes import wintypes as win
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -125,8 +126,33 @@ def collect(root, profile, shell):
     return processes
 
 
+kernel = ctypes.WinDLL("kernel32")
+kernel.OpenThread.argtypes = [win.DWORD, win.BOOL, win.DWORD]
+kernel.OpenThread.restype = win.HANDLE
+kernel.GetThreadDescription.argtypes = [win.HANDLE, ctypes.POINTER(win.LPWSTR)]
+kernel.GetThreadDescription.restype = ctypes.c_long
+kernel.LocalFree.argtypes = [ctypes.c_void_p]
+kernel.CloseHandle.argtypes = [win.HANDLE]
+
+
+def thread_label(tid, ui_thread):
+    if tid == ui_thread:
+        return "window UI thread"
+    handle = kernel.OpenThread(0x0800, False, tid)  # THREAD_QUERY_LIMITED_INFORMATION
+    if handle:
+        value = win.LPWSTR()
+        try:
+            if kernel.GetThreadDescription(handle, ctypes.byref(value)) >= 0 and value:
+                return value.value or "unnamed"
+        finally:
+            if value:
+                kernel.LocalFree(value)
+            kernel.CloseHandle(handle)
+    return "unnamed"
+
+
 def snapshot(root, profile, shell):
-    cpu, memory, roles = {}, 0, []
+    cpu, memory, threads = {}, 0, {}
     for p in collect(root, profile, shell):
         try:
             with p.oneshot():
@@ -135,15 +161,17 @@ def snapshot(root, profile, shell):
                 role = next((a for a in p.cmdline() if a.startswith("--type=")), "main")
                 name = p.name().lower()
                 pid = (p.pid, p.create_time())
+                if shell and p == root:
+                    threads = {t.id: t.user_time + t.system_time for t in p.threads()}
         except psutil.NoSuchProcess:
             continue
         memory += private
-        cpu[pid] = times.user + times.system
-        roles.append(name + ":" + role)
+        cpu[pid] = (times.user + times.system, name + ":" + role)
+    roles = sorted(role for _, role in cpu.values())
     renderer = ("msedgewebview2.exe" if shell else "chrome.exe") + ":--type=renderer"
     if renderer not in roles:
         raise RuntimeError("Renderer missing from sample: " + str(roles))
-    return time.perf_counter(), memory / 2**20, cpu, sorted(roles)
+    return time.perf_counter(), memory / 2**20, cpu, roles, threads
 
 
 def trial(which, exe, profile, server, base):
@@ -170,19 +198,46 @@ def trial(which, exe, profile, server, base):
                     return path in server.ready
             wait_for(ready, which + " " + path)
         time.sleep(SETTLE)
-        start, mem, previous, roles = snapshot(root, profile, is_shell)
+        ui_thread = user.GetWindowThreadProcessId(hwnd, None) if is_shell else None
+        wall_start = time.time()
+        start, mem, previous, roles, prev_threads = snapshot(root, profile, is_shell)
+        thread_names = {tid: thread_label(tid, ui_thread) for tid in prev_threads}
+        process_seconds, thread_seconds = Counter(), Counter()
+        last = start
         memory = [mem]
         samples = [{"seconds": 0, "private_mib": mem, "roles": roles}]
-        total = 0
         for _ in range(INTERVALS):
             time.sleep(INTERVAL)
-            now, mem, cpu, roles = snapshot(root, profile, is_shell)
-            total += sum(max(0, value - previous.get(pid, 0)) for pid, value in cpu.items())
+            now, mem, cpu, roles, threads = snapshot(root, profile, is_shell)
+            interval_cpu = Counter()
+            for pid, (seconds, role) in cpu.items():
+                if pid in previous:
+                    delta = seconds - previous[pid][0]
+                elif pid[1] >= wall_start:
+                    delta = seconds  # Created during the measurement.
+                else:
+                    continue  # No baseline for an older process newly observed.
+                interval_cpu[role] += max(delta, 0)
+            process_seconds.update(interval_cpu)
+            for tid, seconds in threads.items():
+                if tid in prev_threads:
+                    thread_seconds[tid] += max(0, seconds - prev_threads[tid])
+                else:
+                    thread_names[tid] = thread_label(tid, ui_thread)
+            prev_threads = threads
             previous = cpu
             memory.append(mem)
-            samples.append({"seconds": now - start, "private_mib": mem, "roles": roles})
+            samples.append({"seconds": now - start, "private_mib": mem, "roles": roles,
+                            "cpu_pct_by_role": {k: 100 * v / (now - last)
+                                                for k, v in interval_cpu.items()}})
+            last = now
+        pct = 100 / (now - start)
+        by_role = {k: v * pct for k, v in process_seconds.most_common()}
+        hot_threads = [{"tid": tid, "name": thread_names[tid], "cpu_one_core_pct": sec * pct}
+                       for tid, sec in thread_seconds.most_common(5) if sec > 0]
         return {"browser": which, "private_mib": statistics.median(memory),
-                "cpu_one_core_pct": 100 * total / (now - start), "samples": samples}
+                "cpu_one_core_pct": sum(by_role.values()), "cpu_pct_by_role": by_role,
+                "shell_threads": hot_threads, "samples": samples}
     finally:
         processes = collect(root, profile, is_shell) if root.is_running() else []
         for p in processes:
@@ -216,6 +271,10 @@ def main():
                 rows.append(row)
                 print(which, "private MiB", round(row["private_mib"], 1),
                       "CPU % of one core", round(row["cpu_one_core_pct"], 2), flush=True)
+                for role, pct in row["cpu_pct_by_role"].items():
+                    print(f"  {role}: {pct:.3f}%")
+                for thread in row["shell_threads"]:
+                    print(f'  thread {thread["tid"]} {thread["name"]}: {thread["cpu_one_core_pct"]:.3f}%')
         finally:
             server.shutdown()
     result = {"windows": platform.version(), "logical_cpus": psutil.cpu_count(),
