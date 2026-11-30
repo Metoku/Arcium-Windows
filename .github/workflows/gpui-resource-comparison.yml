@@ -1,0 +1,48 @@
+name: Compare released Arcium and GPUI on Windows
+on:
+  push:
+    branches: [prototype/gpui-rune]
+    paths:
+      - .github/workflows/gpui-resource-comparison.yml
+      - scripts/compare_windows_browsers.py
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the tested GPUI executable
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 46364122038
+          name: arcium-gpui-shell-windows-x64
+          github-token: ${{ github.token }}
+          path: work/shell
+      - name: Download the released portable browser
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/Metoku/Arcium-Windows/releases/download/v0.1.0-alpha.3/Arcium-Windows-0.1.0-alpha.3.zip'
+          curl.exe -fLsS --retry 3 $url -o work/browser.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Portable download failed' }
+          $hash = (Get-FileHash work/browser.zip -Algorithm SHA256).Hash
+          if ($hash -ne '0857ebdc28f0225b1b4dc560d0d699906f677588fa0c13a6a1bd3ebc7d44a798') { throw 'Portable checksum mismatch' }
+          7z x -y -owork/portable work/browser.zip | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Portable extraction failed' }
+      - name: Compare fresh profiles on the same pages
+        shell: pwsh
+        run: |
+          python -m pip install psutil==7.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install process counters' }
+          $browser = @(Get-ChildItem work/portable -Recurse -Filter chrome.exe)
+          if ($browser.Count -ne 1) { throw 'Expected one portable browser executable' }
+          python scripts/compare_windows_browsers.py --arcium $browser[0].FullName --shell work/shell/arcium-shell.exe --out work/comparison.json
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arcium-windows-resource-comparison
+          path: work/comparison.json
+          if-no-files-found: error
