@@ -30,9 +30,12 @@ jobs:
       - name: Test sidebar behavior with Rune
         run: cargo +stable test --locked --no-default-features --lib
       - name: Build the GPUI executable
-        run: cargo +stable build --locked
+        run: cargo +stable build --locked --release
+      - name: Verify the standalone shell opens on Windows
+        shell: pwsh
+        run: ./test-packaged-launch.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: arcium-gpui-shell-windows-x64
-          path: native/shell/target/debug/arcium-shell.exe
+          path: native/shell/target/package/arcium-shell.exe
           if-no-files-found: error

@@ -7,7 +7,7 @@ This standalone Windows prototype draws its sidebar and start pane with GPUI. Ru
 Use stable Rust with the x64 MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. From the repository root in PowerShell:
 
 ```powershell
-cargo +stable run --locked --manifest-path .\native\shell\Cargo.toml
+cargo +stable run --release --locked --manifest-path .\native\shell\Cargo.toml
 ```
 
 If GPUI cannot locate the shader compiler, set `$env:GPUI_FXC_PATH` to the full path to your SDK's `x64\fxc.exe` and rerun the command.
@@ -22,4 +22,4 @@ The prototype starts in memory on each launch. It does not read an installed bro
 cargo +stable test --locked --no-default-features --lib --manifest-path .\native\shell\Cargo.toml
 ```
 
-The **GPUI shell on Windows** workflow runs the model and Rune tests, builds the executable, and uploads it as an artifact after a successful build.
+The **GPUI shell on Windows** workflow runs the model and Rune tests, builds the release executable and launches a standalone copy with GPUI’s shader sources hidden. It uploads that copy after the shell window opens and closes cleanly. Distribute the release build so GPUI embeds its compiled Windows shaders.
