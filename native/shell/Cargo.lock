@@ -111,6 +111,8 @@ dependencies = [
  "raw-window-handle",
  "rune",
  "url",
+ "webview2-com",
+ "windows-core 0.61.2",
  "wry",
 ]
 

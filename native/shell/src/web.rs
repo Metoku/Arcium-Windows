@@ -13,6 +13,8 @@ use wry::{
     dpi::{LogicalPosition, LogicalSize},
 };
 
+mod extensions;
+
 type Key = (usize, usize);
 
 struct Page {
@@ -26,6 +28,7 @@ pub(super) struct Pages {
     pages: HashMap<Key, Page>,
     pending: HashMap<Key, url::Url>,
     create: async_channel::Sender<Key>,
+    extensions: extensions::Manager,
 }
 
 impl Pages {
@@ -105,6 +108,7 @@ impl Pages {
 
                     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
                         .with_additional_browser_args("")
+                        .with_browser_extensions_enabled(true)
                         .with_url(url.as_str())
                         .with_visible(false)
                         .with_focused(false)
@@ -159,6 +163,7 @@ impl Pages {
             pages: HashMap::new(),
             pending: HashMap::new(),
             create,
+            extensions: Default::default(),
         }
     }
 }
@@ -249,6 +254,10 @@ impl Shell {
             .p_2()
             .child(div().flex_1().min_w_0().child(Input::new(&self.web.input)))
             .child(
+                button("extensions", "Extensions", self.web.extensions.open)
+                    .on_click(cx.listener(|s, _, w, cx| s.toggle_extensions(w, cx))),
+            )
+            .child(
                 button("go", "Go", false)
                     .on_click(cx.listener(|s, _, w, cx| s.open_address(w, cx))),
             );
@@ -259,6 +268,9 @@ impl Shell {
             .min_w_0()
             .h_full()
             .child(bar);
+        if self.web.extensions.open {
+            pane = pane.child(self.extension_panel(cx));
+        }
         if !self.status.is_empty() {
             pane = pane.child(div().px_3().child(self.status.clone()));
         }

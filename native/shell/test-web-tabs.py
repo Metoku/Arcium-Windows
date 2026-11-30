@@ -2,7 +2,11 @@
 import ctypes
 from ctypes import wintypes as win
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
 import queue
+import re
+import tempfile
 import sys
 import threading
 import time
@@ -29,7 +33,7 @@ class Site(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        if url.path not in ['/one', '/two', '/work']:
+        if url.path not in ['/one', '/two', '/work', '/removed']:
             self.send_error(404)
             return
         # The nonce and the unsaved field value exist only in this document.
@@ -39,7 +43,7 @@ const nonce = crypto.randomUUID();
 const field = document.getElementById('draft');
 field.value = 'unsaved-' + nonce;
 function report() {
-  const q = new URLSearchParams({path:location.pathname, nonce, draft:field.value});
+  const q = new URLSearchParams({path:location.pathname, nonce, draft:field.value,extension:document.documentElement.dataset.extension || 'none'});
   fetch('/state?' + q, {cache:'no-store'});
 }
 report(); setInterval(report, 350);
@@ -86,13 +90,20 @@ def children(visible_only=True):
     return handles
 
 
-def report(path):
+def report(path, extension=None):
     def read():
         try:
             event = events.get_nowait()
         except queue.Empty:
             return None
-        return event if event['path'] == [path] else None
+        if event['path'] != [path]:
+            return None
+        marker = event['extension'][0]
+        if extension is True and not re.fullmatch('[a-p]{32}', marker):
+            return None
+        if extension is False and marker != 'none':
+            raise AssertionError("Removed extension still running: " + marker)
+        return event
     result = wait_for(read, 'live document ' + path)
     nonce = result['nonce'][0]
     assert result['draft'] == ['unsaved-' + nonce], result
@@ -118,23 +129,62 @@ def restored(path, handle, nonce):
     assert report(path) == nonce, 'Document was reloaded: ' + path
 
 
-with ThreadingHTTPServer(('127.0.0.1', 0), Site) as server:
+def choose_extension(folder):
+    from pywinauto import Desktop
+    pid = win.DWORD()
+    user.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    click(width - 105, 23)  # Extensions
+    time.sleep(1)
+    click(342, 63)  # Load unpacked folder
+    dialog = Desktop(backend='win32').window(process=pid.value, class_name='#32770')
+    dialog.wait('visible', timeout=20)
+    edit = next(c for c in dialog.descendants(class_name='Edit') if c.is_visible())
+    edit.set_edit_text(str(folder))
+    dialog.child_window(control_id=1).click()
+    dialog.wait_not('visible', timeout=20)
+    time.sleep(1)
+    click(width - 105, 23)
+
+
+with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0), Site) as server:
+    folder = Path(temp)
+    (folder / 'manifest.json').write_text(json.dumps({
+        'manifest_version': 3, 'name': 'Probe', 'version': '1.0',
+        'content_scripts': [{'matches': ['http://127.0.0.1/*'], 'js': ['mark.js'],
+                             'run_at': 'document_start'}],
+    }), encoding='utf-8')
+    (folder / 'mark.js').write_text("document.addEventListener('DOMContentLoaded', () => {"
+                                   "document.documentElement.dataset.extension = chrome.runtime.id; });",
+                                   encoding='utf-8')
     threading.Thread(target=server.serve_forever, daemon=True).start()
     time.sleep(1)
     one = open_site('/one')
+    report('/one', extension=False)
+    choose_extension(folder)
     click(92, height-108)  # New Tab
     wait_for(lambda: not children(), 'empty new tab')
     two = open_site('/two')
+    report('/two', extension=True)
     click(84, 171)  # first Personal tab
     restored('/one', *one)
     click(85, 99)  # Work
     wait_for(lambda: not children(), 'empty Work tab')
     work = open_site('/work')
+    report('/work', extension=True)
     click(85, 59)  # Personal
     restored('/one', *one)
     click(85, height-27)  # Clear background tabs
     wait_for(lambda: two[0] not in children(False), 'closed background webview')
     click(85, 99)
     restored('/work', *work)
+    click(width - 105, 23)
+    time.sleep(0.8)
+    click(328, 95)  # Remove Probe
+    time.sleep(0.8)
+    click(width - 105, 23)
+    click(92, height-108)
+    open_site('/removed')
+    report('/removed', extension=False)
     server.shutdown()
+print('Verified unpacked MV3 install, content scripts across Spaces, and removal.')
 print('Verified live HTTP navigation, tab and Space switching, unsaved form state and webview disposal.')

@@ -17,6 +17,9 @@ foreach (var file in files.Order())
     var missing = 0;
     foreach (var sample in shell.EventsInProcess.ByEventType<SampledProfileTraceData>())
     {
+        // EventsInProcess also admits events whose process ID is unknown.
+        if (sample.ProcessID != shell.ProcessID)
+            continue;
         var stack = sample.CallStack();
         if (stack == null)
         {
