@@ -5,6 +5,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle, WindowHandle};
 use std::{cell::Cell, collections::HashMap, path::PathBuf};
 use wry::{
     NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
@@ -23,7 +24,8 @@ struct Page {
 pub(super) struct Pages {
     input: Entity<InputState>,
     pages: HashMap<Key, Page>,
-    changed: async_channel::Sender<()>,
+    pending: HashMap<Key, url::Url>,
+    create: async_channel::Sender<Key>,
 }
 
 impl Pages {
@@ -65,58 +67,99 @@ impl Pages {
             }
         })
         .detach();
+        let (create, requests) = async_channel::unbounded();
+        cx.spawn_in(window, async move |shell, cx| {
+            // WebView2 runs a nested Windows message loop during construction.
+            // Take a short GPUI update to read the window, then release it before the COM call.
+            while let Ok(key) = requests.recv().await {
+                let Ok(Some((url, parent, environment))) =
+                    shell.update_in(cx, |shell, window, _| {
+                        let url = shell.web.pending.get(&key)?.clone();
+                        let parent = HasWindowHandle::window_handle(window).map(|h| h.as_raw());
+                        let environment = shell
+                            .web
+                            .pages
+                            .values()
+                            .next()
+                            .map(|p| p.view.environment());
+                        Some((url, parent, environment))
+                    })
+                else {
+                    continue;
+                };
+                let changed = changed.clone();
+                let result = (|| -> Result<WebView, Box<dyn std::error::Error>> {
+                    let RawWindowHandle::Win32(hwnd) = parent? else {
+                        return Err("Expected a Win32 window".into());
+                    };
+                    // SAFETY: Wry reads this HWND on the same UI thread, directly after
+                    // the live window lookup. It creates the native child before pumping messages.
+                    let parent = unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(hwnd)) };
+                    let data = PathBuf::from(
+                        std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?,
+                    )
+                    .join("Arcium GPUI")
+                    .join("WebView2");
+                    std::fs::create_dir_all(&data)?;
+                    let mut context = WebContext::new(Some(data));
+
+                    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+                        .with_additional_browser_args("")
+                        .with_url(url.as_str())
+                        .with_visible(false)
+                        .with_focused(false)
+                        .with_devtools(false)
+                        .with_navigation_handler(|address| {
+                            url::Url::parse(&address)
+                                .is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
+                        })
+                        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                        .with_download_started_handler(|_, _| false)
+                        .with_on_page_load_handler(move |_, _| {
+                            let _ = changed.try_send(());
+                        });
+                    if let Some(env) = environment {
+                        builder = builder.with_environment(env);
+                    }
+                    Ok(builder.build_as_child(&parent)?)
+                })();
+                let finished = shell.update_in(cx, |s, _, cx| {
+                    let Some(latest) = s.web.pending.remove(&key) else {
+                        return;
+                    };
+                    let page = result.and_then(|view| {
+                        if latest != url {
+                            view.load_url(latest.as_str())?;
+                        }
+                        Ok(Page {
+                            view,
+                            last_bounds: Cell::new(None),
+                            location: latest.into(),
+                        })
+                    });
+                    match page {
+                        Ok(page) => {
+                            s.web.pages.insert(key, page);
+                        }
+                        Err(error) if s.active_key() == key => {
+                            s.status = format!("Could not open page: {error}");
+                        }
+                        Err(_) => {}
+                    }
+                    cx.notify();
+                });
+                if finished.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             input,
             pages: HashMap::new(),
-            changed,
+            pending: HashMap::new(),
+            create,
         }
-    }
-
-    fn navigate(
-        &mut self,
-        key: Key,
-        address: &str,
-        window: &Window,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let url = web_address(address)?;
-        if let Some(page) = self.pages.get(&key) {
-            page.view.load_url(url.as_str())?;
-            return Ok(());
-        }
-        let data =
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
-                .join("Arcium GPUI")
-                .join("WebView2");
-        std::fs::create_dir_all(&data)?;
-        let mut context = WebContext::new(Some(data));
-        let changed = self.changed.clone();
-        let mut builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_additional_browser_args("")
-            .with_url(url.as_str())
-            .with_visible(false)
-            .with_focused(false)
-            .with_devtools(false)
-            .with_navigation_handler(|address| {
-                url::Url::parse(&address).is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
-            })
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_on_page_load_handler(move |_, _| {
-                let _ = changed.try_send(());
-            });
-        if let Some(existing) = self.pages.values().next() {
-            builder = builder.with_environment(existing.view.environment());
-        }
-        let view = builder.build_as_child(window)?;
-        self.pages.insert(
-            key,
-            Page {
-                view,
-                last_bounds: Cell::new(None),
-                location: url.into(),
-            },
-        );
-        Ok(())
     }
 }
 
@@ -156,6 +199,9 @@ impl Shell {
 
     pub(super) fn release_cleared_pages(&mut self) {
         self.web
+            .pending
+            .retain(|&(s, id), _| self.spaces[s].tabs().iter().any(|tab| tab.id == id));
+        self.web
             .pages
             .retain(|&(s, id), _| self.spaces[s].tabs().iter().any(|tab| tab.id == id));
     }
@@ -163,19 +209,32 @@ impl Shell {
     fn open_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let address = self.web.input.read(cx).value();
         let key = self.active_key();
-        self.status = match self.web.navigate(key, &address, window) {
-            Ok(()) => {
-                if let Ok(url) = web_address(&address) {
-                    self.web
-                        .input
-                        .update(cx, |v, cx| v.set_value(url.as_str().to_owned(), window, cx));
-                    if let Some(page) = self.web.pages.get_mut(&key) {
-                        page.location = url.into();
+        self.status = match web_address(&address) {
+            Err(error) => error.to_owned(),
+            Ok(url) => {
+                self.web
+                    .input
+                    .update(cx, |v, cx| v.set_value(url.as_str().to_owned(), window, cx));
+                if let Some(page) = self.web.pages.get_mut(&key) {
+                    match page.view.load_url(url.as_str()) {
+                        Ok(()) => {
+                            page.location = url.into();
+                            String::new()
+                        }
+                        Err(error) => format!("Could not open page: {error}"),
                     }
+                } else {
+                    if self.web.pending.insert(key, url).is_none() {
+                        if self.web.create.try_send(key).is_err() {
+                            self.web.pending.remove(&key);
+                            self.status = "Page creation is unavailable.".into();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    String::new()
                 }
-                String::new()
             }
-            Err(err) => format!("Could not open page: {err}"),
         };
         cx.notify();
     }
