@@ -32,7 +32,14 @@ jobs:
       - name: Build the GPUI executable
         run: cargo +stable build --locked --release
       - name: Install Windows dialog automation for the extension test
-        run: python -m pip install pywinauto==0.6.9
+        shell: pwsh
+        run: |
+          if (!(Get-Command tesseract -ErrorAction SilentlyContinue) -and
+              !(Test-Path 'C:\Program Files\Tesseract-OCR\tesseract.exe')) {
+            choco install tesseract -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install OCR for GPUI controls' }
+          }
+          python -m pip install pywinauto==0.6.9 pytesseract==0.3.13
       - name: Verify the standalone shell opens on Windows
         shell: pwsh
         run: ./test-packaged-launch.ps1
@@ -41,3 +48,13 @@ jobs:
           name: arcium-gpui-shell-windows-x64
           path: native/shell/target/package/arcium-shell.exe
           if-no-files-found: error
+      - name: Preserve packaged-test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-test-diagnostics
+          path: |
+            native/shell/target/extension-panel.png
+            native/shell/target/package/arcium-shell.exe
+          if-no-files-found: ignore
+          retention-days: 1

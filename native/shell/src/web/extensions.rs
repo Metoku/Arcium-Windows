@@ -176,6 +176,9 @@ impl Shell {
         let manager = &self.web.extensions;
         let mut panel = div()
             .id("extension-list")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
             .max_h(px(190.))
             .overflow_y_scroll()
             .px_3();
@@ -186,16 +189,18 @@ impl Shell {
             );
         }
         for (i, (name, extension)) in manager.installed.iter().enumerate() {
-            let mut row = div().flex().gap_2().items_center().child(name.clone());
-            if !manager.busy {
+            if manager.busy {
+                panel = panel.child(name.clone());
+            } else {
                 let ext = extension.clone();
-                row = row.child(button(("remove-extension", i), "Remove", false).on_click(
-                    cx.listener(move |s, _, w, cx| {
-                        s.extension_action(Action::Remove(ext.clone()), w, cx)
-                    }),
-                ));
+                panel = panel.child(
+                    button(("remove-extension", i), format!("Remove {name}"), false)
+                        .w_full()
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.extension_action(Action::Remove(ext.clone()), w, cx)
+                        })),
+                );
             }
-            panel = panel.child(row);
         }
         panel.child(manager.message.clone())
     }

@@ -193,8 +193,26 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     restored('/work', *work)
     click(width - 105, 23)
     time.sleep(0.8)
-    click(328, 95)  # Remove Probe
-    time.sleep(0.8)
+    # WebView2 can return built-in extensions alongside Probe. Use OCR to
+    # select the named row in the real UI, and keep the screenshot on failure.
+    from PIL import ImageGrab
+    import pytesseract
+    import shutil
+    tool = shutil.which('tesseract') or r'C:\Program Files\Tesseract-OCR\tesseract.exe'
+    pytesseract.pytesseract.tesseract_cmd = tool
+    origin = win.POINT()
+    user.ClientToScreen(window, ctypes.byref(origin))
+    bounds = (origin.x + round(244 * scale), origin.y + round(42 * scale),
+              origin.x + round(width * scale), origin.y + round(238 * scale))
+    image = ImageGrab.grab(bbox=bounds)
+    image.save('target/extension-panel.png')
+    words = pytesseract.image_to_data(image.resize((image.width*3, image.height*3)),
+                                      config='--psm 6', output_type=pytesseract.Output.DICT)
+    print('Visible extension controls:', words['text'], flush=True)
+    probe = next(i for i, word in enumerate(words['text']) if word.strip().casefold() == 'probe')
+    click(244 + (words['left'][probe] + words['width'][probe]/2)/(3*scale),
+          42 + (words['top'][probe] + words['height'][probe]/2)/(3*scale))
+    time.sleep(2)
     click(width - 105, 23)
     click(92, height-108)
     open_site('/removed')
