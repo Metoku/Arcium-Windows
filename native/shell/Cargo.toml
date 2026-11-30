@@ -8,9 +8,16 @@ publish = false
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest", "x11"], optional = true }
 rune = { version = "=0.14.1", default-features = false, features = ["std"] }
 
+url = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "=0.53.5", default-features = false, optional = true }
+gpui-component = { version = "=0.5.1", optional = true }
+async-channel = { version = "2", optional = true }
+
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui"]
+desktop = ["dep:gpui", "dep:wry", "dep:gpui-component", "dep:async-channel"]
 
 [[bin]]
 name = "arcium-shell"

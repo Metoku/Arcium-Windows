@@ -31,6 +31,8 @@ try {
     if ($process.MainWindowTitle -ne $expectedTitle -or -not $process.Responding) {
         throw "Expected the Arcium window. Observed '$($process.MainWindowTitle)'."
     }
+    python ./test-web-tabs.py ($process.MainWindowHandle.ToInt64())
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged web tab test failed.' }
     if (-not $process.CloseMainWindow() -or -not $process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
         throw 'Shell window opened but did not close cleanly.'
     }

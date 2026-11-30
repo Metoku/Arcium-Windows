@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod web;
 use arcium_shell::{SidebarPolicy, Space};
 use gpui::{
     App, Application, Bounds, Context, Div, ElementId, SharedString, Stateful, TitlebarOptions,
@@ -7,6 +9,8 @@ use gpui::{
 struct Shell {
     spaces: [Space; 2],
     selected: usize,
+    #[cfg(windows)]
+    web: web::Pages,
     policy: SidebarPolicy,
     status: String,
 }
@@ -18,6 +22,8 @@ fn button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .h(px(32.))
+        .flex_shrink_0()
         .child(label.into())
         .px_3()
         .py_1()
@@ -38,13 +44,17 @@ impl Render for Shell {
             .gap_2()
             .p_3()
             .bg(rgb(0x191d29))
-            .child("Spaces");
+            .child(div().h(px(24.)).child("Spaces"));
         for (i, item) in self.spaces.iter().enumerate() {
             sidebar = sidebar.child(
                 button(("space", i), item.name, i == self.selected).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                    move |this, _, _window, cx| {
+                        #[cfg(windows)]
+                        let old = this.active_key();
                         this.selected = i;
                         this.status.clear();
+                        #[cfg(windows)]
+                        this.finish_switch(old, _window, cx);
                         cx.notify();
                     },
                 )),
@@ -66,9 +76,13 @@ impl Render for Shell {
                 format!("Tab {id}")
             };
             rows = rows.child(button(("tab", id), title, id == space.active()).on_click(
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, _window, cx| {
+                    #[cfg(windows)]
+                    let old = this.active_key();
                     this.spaces[this.selected].select(id);
                     this.status.clear();
+                    #[cfg(windows)]
+                    this.finish_switch(old, _window, cx);
                     cx.notify();
                 }),
             ));
@@ -78,12 +92,16 @@ impl Render for Shell {
             .iter()
             .any(|t| t.id == space.active() && t.pinned);
         sidebar = sidebar
-            .child("Tabs")
+            .child(div().h(px(24.)).child("Tabs"))
             .child(rows)
             .child(
-                button("new", "New Tab", false).on_click(cx.listener(|this, _, _, cx| {
+                button("new", "New Tab", false).on_click(cx.listener(|this, _, _window, cx| {
+                    #[cfg(windows)]
+                    let old = this.active_key();
                     this.spaces[this.selected].new_tab();
                     this.status.clear();
+                    #[cfg(windows)]
+                    this.finish_switch(old, _window, cx);
                     cx.notify();
                 })),
             )
@@ -105,36 +123,44 @@ impl Render for Shell {
                             Ok(n) => format!("Closed {n} background tabs."),
                             Err(err) => format!("Clear failed: {err}"),
                         };
+                        #[cfg(windows)]
+                        this.release_cleared_pages();
                         cx.notify();
                     },
                 )),
             );
-        div()
+        let layout = div()
             .size_full()
             .flex()
             .bg(rgb(0x10131a))
             .text_color(rgb(0xe0e6ef))
-            .child(sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_xl().child(format!(
-                        "{} · Tab {}",
-                        space.name,
-                        space.active()
-                    )))
-                    .child(self.status.clone()),
-            )
+            .child(sidebar);
+        #[cfg(windows)]
+        let layout = layout.child(self.web_pane(cx));
+        #[cfg(not(windows))]
+        let layout = layout.child(
+            div()
+                .flex_1()
+                .p_6()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xl()
+                        .child(format!("{} · Tab {}", space.name, space.active())),
+                )
+                .child(self.status.clone()),
+        );
+        layout
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = SidebarPolicy::load()?;
     Application::new().run(move |cx: &mut App| {
+        #[cfg(windows)]
+        gpui_component::init(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -151,13 +177,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| Shell {
+            |_window, cx| {
+                let shell = cx.new(|_cx| Shell {
+                    #[cfg(windows)]
+                    web: web::Pages::new(_window, _cx),
                     spaces: [Space::new("Personal"), Space::new("Work")],
                     selected: 0,
                     policy,
                     status: String::new(),
-                })
+                });
+                #[cfg(windows)]
+                let shell = cx.new(|cx| gpui_component::Root::new(shell, _window, cx));
+                shell
             },
         )
         .expect("could not open the Arcium prototype window");

@@ -125,3 +125,59 @@ mod tests {
         assert_eq!(spaces[1].active(), 2);
     }
 }
+
+/// Accept explicit web addresses or a host with an implicit HTTPS scheme.
+pub fn web_address(input: &str) -> Result<url::Url, &'static str> {
+    let input = input.trim();
+    if input.is_empty()
+        || input
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err("Enter a web address.");
+    }
+    let url = if input.contains("://") {
+        url::Url::parse(input)
+    } else {
+        url::Url::parse(&format!("https://{input}"))
+    }
+    .map_err(|_| "Enter a valid HTTP or HTTPS address.")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Use an HTTP or HTTPS address without embedded credentials.");
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    #[test]
+    fn accepts_web_addresses_and_ports() {
+        assert_eq!(
+            web_address(" example.org ").unwrap().as_str(),
+            "https://example.org/"
+        );
+        assert_eq!(
+            web_address("http://localhost:8090/a?b=c").unwrap().port(),
+            Some(8090)
+        );
+    }
+    #[test]
+    fn rejects_non_web_input() {
+        for input in [
+            "",
+            "two words",
+            "file:///secret",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "https://user:pass@example.org",
+            "C:\\Windows",
+        ] {
+            assert!(web_address(input).is_err(), "{input}");
+        }
+    }
+}
