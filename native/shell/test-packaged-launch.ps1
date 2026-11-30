@@ -5,7 +5,7 @@ $exe = Copy-Item 'target/release/arcium-shell.exe' $package -PassThru
 
 # On the build runner, a debug executable could accidentally find its hard-coded
 # shader paths. Simulate a machine with only the distributed executable.
-$metadata = cargo +stable metadata --locked --format-version 1 | ConvertFrom-Json
+$metadata = cargo +stable metadata --locked --filter-platform x86_64-pc-windows-msvc --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw 'Could not locate the GPUI package.' }
 $gpui = @($metadata.packages | Where-Object name -eq 'gpui')
 if ($gpui.Count -ne 1) { throw 'Expected one GPUI package.' }

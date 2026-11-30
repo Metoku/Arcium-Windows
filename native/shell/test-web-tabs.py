@@ -138,10 +138,24 @@ def choose_extension(folder):
     click(342, 63)  # Load unpacked folder
     dialog = Desktop(backend='win32').window(process=pid.value, class_name='#32770')
     dialog.wait('visible', timeout=20)
-    edit = next(c for c in dialog.descendants(class_name='Edit') if c.is_visible())
+    picker = dialog.wrapper_object()
+    # The address/search bar has its own Edit control. Target the shell
+    # dialog's file-name combo, where Windows expects the selected folder.
+    inputs = [c for c in picker.descendants(class_name='Edit') if c.is_visible()]
+    print('Picker fields:', [(c.control_id(), c.parent().control_id(), c.rectangle())
+                             for c in inputs], flush=True)
+    edit = next((c for c in inputs if c.parent().control_id() == 1148
+                 or c.control_id() == 1152), None)
+    if edit is None:
+        edit = max(inputs, key=lambda c: c.rectangle().top)
     edit.set_edit_text(str(folder))
-    dialog.child_window(control_id=1).click()
-    dialog.wait_not('visible', timeout=20)
+    ok = dialog.child_window(control_id=1).wrapper_object()
+    ok.click()
+    # A folder picker may navigate into the typed folder on the first OK.
+    time.sleep(1)
+    if user.IsWindowVisible(picker.handle):
+        ok.click()
+    wait_for(lambda: not user.IsWindowVisible(picker.handle), 'folder picker to close', 10)
     time.sleep(1)
     click(width - 105, 23)
 
