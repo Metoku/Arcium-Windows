@@ -4,6 +4,7 @@ from ctypes import wintypes as win
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+from PIL import ImageGrab
 import queue
 import re
 import tempfile
@@ -23,6 +24,9 @@ rect = win.RECT()
 assert user.GetClientRect(window, ctypes.byref(rect))
 width, height = rect.right / scale, rect.bottom / scale
 events = queue.Queue()
+
+
+PAGE_COLORS = {"/one": "#27c586", "/two": "#bf616a", "/work": "#658ad9", "/removed": "#cbb546"}
 
 
 class Site(BaseHTTPRequestHandler):
@@ -48,6 +52,7 @@ function report() {
 }
 report(); setInterval(report, 350);
 </script>"""
+        body += f"<style>html {{ background: {PAGE_COLORS[url.path]} }}</style>".encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/html')
         self.send_header('Cache-Control', 'no-store')
@@ -110,12 +115,29 @@ def report(path, extension=None):
     return nonce
 
 
+def check_page_pixels(path):
+    expected = bytes.fromhex(PAGE_COLORS[path][1:])
+    def visible():
+        bounds = win.RECT()
+        if not user.GetClientRect(window, ctypes.byref(bounds)):
+            raise ctypes.WinError()
+        origin = win.POINT()
+        if not user.ClientToScreen(window, ctypes.byref(origin)):
+            raise ctypes.WinError()
+        # Sample the actual desktop, including GPUI and native child windows.
+        x, y = origin.x + (bounds.right + round(244 * scale)) // 2, origin.y + bounds.bottom // 2
+        rgb = ImageGrab.grab(bbox=(x, y, x + 1, y + 1), all_screens=True).getpixel((0, 0))
+        return all(abs(a - b) <= 5 for a, b in zip(rgb, expected))
+    wait_for(visible, 'visible page pixels for ' + path, timeout=15)
+
+
 def open_site(path):
     click(340, 23)
     for c in f'http://127.0.0.1:{server.server_port}{path}':
         post(0x102, ord(c), 1)
     click(width - 25, 23)
     nonce = report(path)
+    check_page_pixels(path)
     handles = children()
     assert len(handles) == 1, handles
     return handles[0], nonce
@@ -127,6 +149,7 @@ def restored(path, handle, nonce):
     while not events.empty():
         events.get_nowait()
     assert report(path) == nonce, 'Document was reloaded: ' + path
+    check_page_pixels(path)
 
 
 def choose_extension(folder):
@@ -173,6 +196,12 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     time.sleep(1)
     one = open_site('/one')
+    user.ShowWindow(window, 3)  # SW_MAXIMIZE
+    wait_for(lambda: user.IsZoomed(window), 'maximized shell')
+    check_page_pixels('/one')
+    user.ShowWindow(window, 9)  # SW_RESTORE
+    wait_for(lambda: not user.IsZoomed(window), 'restored shell')
+    check_page_pixels('/one')
     report('/one', extension=False)
     choose_extension(folder)
     click(92, height-108)  # New Tab
@@ -195,7 +224,6 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     time.sleep(0.8)
     # WebView2 can return built-in extensions alongside Probe. Use OCR to
     # select the named row in the real UI, and keep the screenshot on failure.
-    from PIL import ImageGrab
     import pytesseract
     import shutil
     tool = shutil.which('tesseract') or r'C:\Program Files\Tesseract-OCR\tesseract.exe'
@@ -219,4 +247,5 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     report('/removed', extension=False)
     server.shutdown()
 print('Verified unpacked MV3 install, content scripts across Spaces, and removal.')
+print('Verified visible page pixels across navigation, maximize/restore, tabs and Spaces.')
 print('Verified live HTTP navigation, tab and Space switching, unsaved form state and webview disposal.')

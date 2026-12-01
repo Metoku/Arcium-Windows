@@ -157,6 +157,12 @@ impl Render for Shell {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // GPUI's DirectComposition target is above child HWNDs. Use its HWND
+    // swap chain so the WebView2 child paints above the shell background.
+    #[cfg(windows)]
+    unsafe {
+        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1")
+    };
     let policy = SidebarPolicy::load()?;
     Application::new().run(move |cx: &mut App| {
         #[cfg(windows)]
