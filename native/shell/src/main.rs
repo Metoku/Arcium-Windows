@@ -70,13 +70,23 @@ impl Render for Shell {
             .gap_1();
         for tab in space.tabs() {
             let id = tab.id;
+            let title = format!("Tab {id}");
+            #[cfg(windows)]
+            let title = self
+                .web
+                .title((self.selected, id))
+                .unwrap_or(&title)
+                .to_owned();
             let title = if tab.pinned {
-                format!("Pinned · Tab {id}")
+                format!("Pinned · {title}")
             } else {
-                format!("Tab {id}")
+                title
             };
-            rows = rows.child(button(("tab", id), title, id == space.active()).on_click(
-                cx.listener(move |this, _, _window, cx| {
+            let select = button(("tab", id), title, id == space.active())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .on_click(cx.listener(move |this, _, _window, cx| {
                     #[cfg(windows)]
                     let old = this.active_key();
                     this.spaces[this.selected].select(id);
@@ -84,8 +94,27 @@ impl Render for Shell {
                     #[cfg(windows)]
                     this.finish_switch(old, _window, cx);
                     cx.notify();
-                }),
-            ));
+                }));
+            rows = rows.child(
+                div().flex().flex_shrink_0().gap_1().child(select).child(
+                    button(("close-tab", id), "×", false)
+                        .w(px(32.))
+                        .px_0()
+                        .text_center()
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            #[cfg(windows)]
+                            let old = this.active_key();
+                            this.spaces[this.selected].close(id);
+                            this.status.clear();
+                            #[cfg(windows)]
+                            {
+                                this.finish_switch(old, _window, cx);
+                                this.release_cleared_pages();
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
         }
         let pinned = space
             .tabs()

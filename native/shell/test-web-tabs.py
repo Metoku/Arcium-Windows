@@ -5,8 +5,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from PIL import ImageGrab
+from pywinauto import clipboard, mouse
+from pywinauto.keyboard import send_keys
+import pytesseract
 import queue
 import re
+import shutil
 import tempfile
 import sys
 import threading
@@ -24,9 +28,18 @@ rect = win.RECT()
 assert user.GetClientRect(window, ctypes.byref(rect))
 width, height = rect.right / scale, rect.bottom / scale
 events = queue.Queue()
+pytesseract.pytesseract.tesseract_cmd = shutil.which('tesseract') or r'C:\Program Files\Tesseract-OCR\tesseract.exe'
 
 
-PAGE_COLORS = {"/one": "#27c586", "/two": "#bf616a", "/work": "#658ad9", "/removed": "#cbb546"}
+def failure_screenshot(kind, value, trace):
+    ImageGrab.grab(all_screens=True).save('target/navigation.png')
+    sys.__excepthook__(kind, value, trace)
+
+
+sys.excepthook = failure_screenshot
+
+
+PAGE_COLORS = {"/one": "#27c586", "/two": "#bf616a", "/work": "#658ad9", "/removed": "#cbb546", "/next": "#7b60ab"}
 
 
 class Site(BaseHTTPRequestHandler):
@@ -37,17 +50,20 @@ class Site(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        if url.path not in ['/one', '/two', '/work', '/removed']:
+        if url.path not in PAGE_COLORS:
             self.send_error(404)
             return
         # The nonce and the unsaved field value exist only in this document.
         body = b"""<!doctype html><title>Live tab test</title><input id="draft">
+<button style="position:absolute;left:20px;top:60px;width:150px;height:30px"
+  onclick="history.pushState({}, '', '#section'); document.title='Next section'; report()">Same document</button>
 <script>
+document.title = location.pathname.slice(1) + ' page';
 const nonce = crypto.randomUUID();
 const field = document.getElementById('draft');
 field.value = 'unsaved-' + nonce;
 function report() {
-  const q = new URLSearchParams({path:location.pathname, nonce, draft:field.value,extension:document.documentElement.dataset.extension || 'none'});
+  const q = new URLSearchParams({path:location.pathname, nonce, draft:field.value, hash:location.hash, extension:document.documentElement.dataset.extension || 'none'});
   fetch('/state?' + q, {cache:'no-store'});
 }
 report(); setInterval(report, 350);
@@ -79,10 +95,16 @@ def post(message, word, data):
 
 
 def click(x, y):
-    point = (round(y * scale) << 16) | round(x * scale)
-    for message, flags in [(0x200, 0), (0x201, 1), (0x202, 0)]:
-        post(message, flags, point)
+    # Real input also transfers OS focus from WebView2 back to GPUI.
+    point = win.POINT(round(x * scale), round(y * scale))
+    user.ClientToScreen(window, ctypes.byref(point))
+    mouse.click(coords=(point.x, point.y))
     time.sleep(0.18)
+
+
+def discard_reports():
+    while not events.empty():
+        events.get_nowait()
 
 
 def children(visible_only=True):
@@ -95,13 +117,17 @@ def children(visible_only=True):
     return handles
 
 
-def report(path, extension=None):
+def report(path, extension=None, different_from=None, fragment=None):
     def read():
         try:
             event = events.get_nowait()
         except queue.Empty:
             return None
         if event['path'] != [path]:
+            return None
+        if different_from is not None and event['nonce'] == [different_from]:
+            return None
+        if fragment is not None and event.get('hash', [''])[0] != fragment:
             return None
         marker = event['extension'][0]
         if extension is True and not re.fullmatch('[a-p]{32}', marker):
@@ -132,15 +158,48 @@ def check_page_pixels(path):
 
 
 def open_site(path):
-    click(340, 23)
+    click(width - 250, 23)
+    send_keys('^a')
     for c in f'http://127.0.0.1:{server.server_port}{path}':
         post(0x102, ord(c), 1)
+    discard_reports()
     click(width - 25, 23)
     nonce = report(path)
     check_page_pixels(path)
     handles = children()
     assert len(handles) == 1, handles
     return handles[0], nonce
+
+
+def check_address(path):
+    expected = f'http://127.0.0.1:{server.server_port}{path}'
+    def read():
+        click(width - 250, 23)
+        send_keys('^a^c')
+        return clipboard.GetData() == expected
+    wait_for(read, 'address bar ' + path)
+
+
+def history_to(x, path):
+    # Allow the asynchronous history notification to update disabled controls.
+    time.sleep(0.4)
+    discard_reports()
+    click(x, 23)
+    check_page_pixels(path)
+    check_address(path)
+    return report(path)
+
+
+def check_title(title):
+    def read():
+        point = win.POINT()
+        user.ClientToScreen(window, ctypes.byref(point))
+        bounds = (point.x + round(12*scale), point.y + round(156*scale),
+                  point.x + round(196*scale), point.y + round(188*scale))
+        image = ImageGrab.grab(bbox=bounds)
+        words = pytesseract.image_to_string(image.resize((image.width*3, image.height*3)), config='--psm 7')
+        return title.casefold() in words.casefold()
+    wait_for(read, 'tab title ' + title, timeout=15)
 
 
 def restored(path, handle, nonce):
@@ -196,6 +255,7 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     time.sleep(1)
     one = open_site('/one')
+    check_title('one page')
     user.ShowWindow(window, 3)  # SW_MAXIMIZE
     wait_for(lambda: user.IsZoomed(window), 'maximized shell')
     check_page_pixels('/one')
@@ -204,10 +264,39 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     check_page_pixels('/one')
     report('/one', extension=False)
     choose_extension(folder)
+    click(434, 23)  # Reload an already open page after extension installation.
+    one = (one[0], report('/one', extension=True, different_from=one[1]))
+    check_page_pixels('/one')
+    next_page = open_site('/next')
+    assert next_page[0] == one[0], 'Navigation replaced the tab webview'
+    history_to(280, '/one')  # Back
+    history_to(354, '/next')  # Forward
+    before_reload = report('/next')
+    click(434, 23)
+    after_reload = report('/next', extension=True, different_from=before_reload)
+    check_page_pixels('/next')
+    # Exercise a same-document history entry through the real page button.
+    bounds = win.RECT()
+    user.GetWindowRect(next_page[0], ctypes.byref(bounds))
+    mouse.click(coords=(bounds.left + round(95*scale), bounds.top + round(75*scale)))
+    assert report('/next', fragment='#section') == after_reload
+    check_address('/next#section')
+    check_title('Next section')
+    history_to(280, '/next')
+    assert report('/next', fragment='') == after_reload
+    click(354, 23)
+    check_address('/next#section')
+    assert report('/next', fragment='#section') == after_reload
+    one = open_site('/one')
     click(92, height-108)  # New Tab
     wait_for(lambda: not children(), 'empty new tab')
     two = open_site('/two')
     report('/two', extension=True)
+    click(216, 208)  # Close the selected second tab and select its neighbor.
+    restored('/one', *one)
+    wait_for(lambda: two[0] not in children(False), 'closed active webview')
+    click(92, height-108)
+    two = open_site('/two')
     click(84, 171)  # first Personal tab
     restored('/one', *one)
     click(85, 99)  # Work
@@ -224,10 +313,6 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     time.sleep(0.8)
     # WebView2 can return built-in extensions alongside Probe. Use OCR to
     # select the named row in the real UI, and keep the screenshot on failure.
-    import pytesseract
-    import shutil
-    tool = shutil.which('tesseract') or r'C:\Program Files\Tesseract-OCR\tesseract.exe'
-    pytesseract.pytesseract.tesseract_cmd = tool
     origin = win.POINT()
     user.ClientToScreen(window, ctypes.byref(origin))
     bounds = (origin.x + round(244 * scale), origin.y + round(42 * scale),
@@ -243,9 +328,24 @@ with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(('127.0.0.1', 0)
     time.sleep(2)
     click(width - 105, 23)
     click(92, height-108)
-    open_site('/removed')
+    removed = open_site('/removed')
     report('/removed', extension=False)
+    click(216, 171)  # Close a background tab without changing selection.
+    restored('/removed', *removed)
+    wait_for(lambda: work[0] not in children(False), 'closed Work background webview')
+    click(216, 171)  # Close the last Work tab; a fresh empty tab remains.
+    wait_for(lambda: not children(), 'empty replacement for the last tab')
+    wait_for(lambda: removed[0] not in children(False), 'closed last webview')
+    click(85, 59)
+    restored('/one', *one)  # The other Space was left intact.
+    click(85, 99)
+    fresh = open_site('/removed')
+    time.sleep(0.4)
+    click(280, 23)  # Back is disabled in a fresh tab with no history.
+    restored('/removed', *fresh)
+    check_address('/removed')
     server.shutdown()
+print('Verified Back, Forward, Reload, live page titles, same-document URLs, and active/background/last-tab closing.')
 print('Verified unpacked MV3 install, content scripts across Spaces, and removal.')
 print('Verified visible page pixels across navigation, maximize/restore, tabs and Spaces.')
 print('Verified live HTTP navigation, tab and Space switching, unsaved form state and webview disposal.')

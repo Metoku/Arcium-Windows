@@ -14,6 +14,7 @@ use wry::{
 };
 
 mod extensions;
+mod navigation;
 
 type Key = (usize, usize);
 
@@ -21,6 +22,7 @@ struct Page {
     view: WebView,
     last_bounds: Cell<Option<(Bounds<Pixels>, f32)>>,
     location: String,
+    navigation: navigation::State,
 }
 
 pub(super) struct Pages {
@@ -40,27 +42,17 @@ impl Pages {
             }
         })
         .detach();
-        let (changed, events) = async_channel::bounded(1);
+        let (changed, events) = async_channel::unbounded();
         cx.spawn_in(window, async move |shell, cx| {
-            while events.recv().await.is_ok() {
+            while let Ok(key) = events.recv().await {
+                let mut keys = std::collections::HashSet::from([key]);
+                while let Ok(key) = events.try_recv() {
+                    keys.insert(key);
+                }
                 if shell
                     .update_in(cx, |shell, window, cx| {
-                        let key = shell.active_key();
-                        if let Some(page) = shell.web.pages.get_mut(&key) {
-                            if let Ok(url) = page.view.url() {
-                                if !url.is_empty() && url != "about:blank" && url != page.location {
-                                    let editing =
-                                        shell.web.input.read(cx).value().as_ref() != page.location;
-                                    page.location = url.clone();
-                                    if !editing {
-                                        shell
-                                            .web
-                                            .input
-                                            .update(cx, |v, cx| v.set_value(url, window, cx));
-                                    }
-                                    cx.notify();
-                                }
-                            }
+                        for key in keys {
+                            shell.refresh_navigation(key, window, cx);
                         }
                     })
                     .is_err()
@@ -90,7 +82,6 @@ impl Pages {
                 else {
                     continue;
                 };
-                let changed = changed.clone();
                 let result = (|| -> Result<WebView, Box<dyn std::error::Error>> {
                     let RawWindowHandle::Win32(hwnd) = parent? else {
                         return Err("Expected a Win32 window".into());
@@ -105,6 +96,7 @@ impl Pages {
                     .join("WebView2");
                     std::fs::create_dir_all(&data)?;
                     let mut context = WebContext::new(Some(data));
+                    let loaded = changed.clone();
 
                     let mut builder = WebViewBuilder::new_with_web_context(&mut context)
                         .with_additional_browser_args("")
@@ -120,12 +112,14 @@ impl Pages {
                         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                         .with_download_started_handler(|_, _| false)
                         .with_on_page_load_handler(move |_, _| {
-                            let _ = changed.try_send(());
+                            let _ = loaded.try_send(key);
                         });
                     if let Some(env) = environment {
                         builder = builder.with_environment(env);
                     }
-                    Ok(builder.build_as_child(&parent)?)
+                    let view = builder.build_as_child(&parent)?;
+                    navigation::watch(&view, key, &changed)?;
+                    Ok(view)
                 })();
                 let finished = shell.update_in(cx, |s, _, cx| {
                     let Some(latest) = s.web.pending.remove(&key) else {
@@ -139,11 +133,13 @@ impl Pages {
                             view,
                             last_bounds: Cell::new(None),
                             location: latest.into(),
+                            navigation: Default::default(),
                         })
                     });
                     match page {
                         Ok(page) => {
                             s.web.pages.insert(key, page);
+                            let _ = changed.try_send(key);
                         }
                         Err(error) if s.active_key() == key => {
                             s.status = format!("Could not open page: {error}");
@@ -252,6 +248,15 @@ impl Shell {
             .items_center()
             .gap_2()
             .p_2()
+            .child(self.navigation_button("back", "Back", 56., navigation::Action::Back, cx))
+            .child(self.navigation_button(
+                "forward",
+                "Forward",
+                76.,
+                navigation::Action::Forward,
+                cx,
+            ))
+            .child(self.navigation_button("reload", "Reload", 68., navigation::Action::Reload, cx))
             .child(div().flex_1().min_w_0().child(Input::new(&self.web.input)))
             .child(
                 button("extensions", "Extensions", self.web.extensions.open)

@@ -55,6 +55,7 @@ jobs:
           name: gpui-test-diagnostics
           path: |
             native/shell/target/extension-panel.png
+            native/shell/target/navigation.png
             native/shell/target/package/arcium-shell.exe
           if-no-files-found: ignore
           retention-days: 1

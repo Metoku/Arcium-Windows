@@ -66,6 +66,18 @@ impl Space {
         }
     }
 
+    pub fn close(&mut self, id: usize) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.new_tab();
+        } else if self.active == id {
+            self.active = self.tabs[index.min(self.tabs.len() - 1)].id;
+        }
+    }
+
     pub fn toggle_pin(&mut self) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == self.active) {
             tab.pinned = !tab.pinned;
@@ -90,6 +102,37 @@ impl Space {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_selects_a_neighbor_and_keeps_background_selection() {
+        let mut space = Space::new("Personal");
+        space.new_tab();
+        space.new_tab();
+        space.select(2);
+        space.close(1);
+        assert_eq!(space.active(), 2);
+        space.close(2);
+        assert_eq!(space.active(), 3);
+        space.new_tab();
+        space.close(4);
+        assert_eq!(space.active(), 3);
+        space.close(100);
+        assert_eq!(space.tabs().len(), 1);
+    }
+
+    #[test]
+    fn closing_the_last_pinned_tab_creates_a_fresh_unpinned_tab() {
+        let mut spaces = [Space::new("Personal"), Space::new("Work")];
+        spaces[0].toggle_pin();
+        spaces[0].close(1);
+        assert_eq!(spaces[0].tabs().len(), 1);
+        assert_eq!(spaces[0].active(), 2);
+        assert!(!spaces[0].tabs()[0].pinned);
+        spaces[0].new_tab();
+        assert_eq!(spaces[0].active(), 3);
+        assert_eq!(spaces[1].active(), 1);
+        assert_eq!(spaces[1].tabs().len(), 1);
+    }
 
     #[test]
     fn rune_rule_protects_active_and_pinned_tabs() {
